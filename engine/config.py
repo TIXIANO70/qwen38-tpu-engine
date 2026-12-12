@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -108,6 +109,11 @@ class Cfg:
     gdn_rec_prec: str = "f32"
 
     def __post_init__(self) -> None:
+        self._validate_backbone()
+        self._validate_attention_and_gdn()
+        self._validate_runtime()
+
+    def _validate_backbone(self) -> None:
         if self.hidden_size <= 0 or self.intermediate_size <= 0 or self.vocab_size <= 0:
             raise ValueError("hidden_size, intermediate_size, and vocab_size must be positive")
         if self.full_attention_interval < 2:
@@ -117,6 +123,18 @@ class Cfg:
                 f"num_hidden_layers ({self.num_hidden_layers}) must be a positive multiple of "
                 f"full_attention_interval ({self.full_attention_interval})"
             )
+        if self.max_position_embeddings <= 0:
+            raise ValueError(f"max_position_embeddings must be positive, got {self.max_position_embeddings}")
+        if not math.isfinite(self.rms_norm_eps) or self.rms_norm_eps <= 0.0:
+            raise ValueError(f"rms_norm_eps must be finite and positive, got {self.rms_norm_eps}")
+        if self.num_nextn_predict_layers not in (0, 1):
+            raise ValueError(
+                f"num_nextn_predict_layers must be 0 or 1 in v1, got {self.num_nextn_predict_layers}"
+            )
+        if self.mtp_rope_offset not in (0, 1):
+            raise ValueError(f"mtp_rope_offset must be 0 or 1, got {self.mtp_rope_offset}")
+
+    def _validate_attention_and_gdn(self) -> None:
         if self.num_attention_heads <= 0 or self.num_key_value_heads <= 0:
             raise ValueError("num_attention_heads and num_key_value_heads must be positive")
         if self.num_attention_heads % self.num_key_value_heads != 0:
@@ -126,6 +144,10 @@ class Cfg:
             )
         if self.head_dim <= 0 or self.head_dim % 4 != 0:
             raise ValueError(f"head_dim ({self.head_dim}) must be a positive multiple of 4")
+        if not math.isfinite(self.partial_rotary_factor) or not (0.0 < self.partial_rotary_factor <= 1.0):
+            raise ValueError(f"partial_rotary_factor must be in (0, 1], got {self.partial_rotary_factor}")
+        if not math.isfinite(self.rope_theta) or self.rope_theta <= 0.0:
+            raise ValueError(f"rope_theta must be finite and positive, got {self.rope_theta}")
         rotary = int(round(self.head_dim * self.partial_rotary_factor))
         if rotary <= 0 or rotary > self.head_dim or rotary % 2 != 0:
             raise ValueError(
@@ -146,10 +168,8 @@ class Cfg:
             )
         if self.linear_conv_kernel_dim < 2:
             raise ValueError(f"linear_conv_kernel_dim must be >= 2, got {self.linear_conv_kernel_dim}")
-        if self.num_nextn_predict_layers < 0:
-            raise ValueError(f"num_nextn_predict_layers must be >= 0, got {self.num_nextn_predict_layers}")
-        if self.mtp_rope_offset not in (0, 1):
-            raise ValueError(f"mtp_rope_offset must be 0 or 1, got {self.mtp_rope_offset}")
+
+    def _validate_runtime(self) -> None:
         if self.max_len <= 0 or self.max_len > self.max_position_embeddings:
             raise ValueError(
                 f"max_len ({self.max_len}) must be in (0, max_position_embeddings={self.max_position_embeddings}]"
@@ -237,19 +257,28 @@ class Cfg:
             cfg_path = Path(path_or_dict)
             if cfg_path.is_dir():
                 cfg_path = cfg_path / "config.json"
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, Mapping):
+                raise ValueError(f"Expected JSON object in {cfg_path}, got {type(loaded).__name__}")
+            raw = dict(loaded)
         elif isinstance(path_or_dict, Mapping):
             raw = dict(path_or_dict)
         else:
             raise TypeError(f"Expected path or mapping, got {type(path_or_dict).__name__}")
+
+        def _pick(*values: Any, default: Any) -> Any:
+            for val in values:
+                if val is not None:
+                    return val
+            return default
 
         tc = dict(raw["text_config"]) if isinstance(raw.get("text_config"), Mapping) else raw
         rope = tc.get("rope_parameters") or tc.get("rope_scaling") or {}
         if not isinstance(rope, Mapping):
             rope = {}
 
-        num_layers = int(tc.get("num_hidden_layers", cls.num_hidden_layers))
-        full_interval = int(tc.get("full_attention_interval", cls.full_attention_interval))
+        num_layers = int(_pick(tc.get("num_hidden_layers"), default=cls.num_hidden_layers))
+        full_interval = int(_pick(tc.get("full_attention_interval"), default=cls.full_attention_interval))
         layer_types = tc.get("layer_types")
         if layer_types is not None:
             expected = [
@@ -262,37 +291,51 @@ class Cfg:
                     f"superblocks for full_attention_interval={full_interval}: got {list(layer_types)[:8]}..."
                 )
 
-        max_pos = int(tc.get("max_position_embeddings", cls.max_position_embeddings))
-        max_len = int(overrides.pop("max_len", max_pos))
-        kv_block = int(overrides.pop("kv_block", min(cls.kv_block, max_len)))
-        snap_chunk = int(overrides.pop("snap_chunk", min(cls.snap_chunk, max_len)))
+        max_pos = int(_pick(tc.get("max_position_embeddings"), default=cls.max_position_embeddings))
+        max_len_raw = overrides.pop("max_len", None)
+        max_len = int(max_pos if max_len_raw is None else max_len_raw)
+        kv_block_raw = overrides.pop("kv_block", None)
+        kv_block = int(math.gcd(cls.kv_block, max_len) if kv_block_raw is None else kv_block_raw)
+        snap_chunk_raw = overrides.pop("snap_chunk", None)
+        snap_chunk = int(math.gcd(cls.snap_chunk, max_len) if snap_chunk_raw is None else snap_chunk_raw)
 
-        mtp_layers = tc.get(
-            "mtp_num_hidden_layers",
-            tc.get("num_nextn_predict_layers", raw.get("mtp_num_hidden_layers", cls.num_nextn_predict_layers)),
+        mtp_layers = _pick(
+            tc.get("mtp_num_hidden_layers"),
+            tc.get("num_nextn_predict_layers"),
+            raw.get("mtp_num_hidden_layers"),
+            raw.get("num_nextn_predict_layers"),
+            default=cls.num_nextn_predict_layers,
         )
 
         params: dict[str, Any] = {
-            "hidden_size": int(tc.get("hidden_size", cls.hidden_size)),
-            "intermediate_size": int(tc.get("intermediate_size", cls.intermediate_size)),
-            "vocab_size": int(tc.get("vocab_size", cls.vocab_size)),
-            "tie_word_embeddings": bool(tc.get("tie_word_embeddings", raw.get("tie_word_embeddings", False))),
+            "hidden_size": int(_pick(tc.get("hidden_size"), default=cls.hidden_size)),
+            "intermediate_size": int(_pick(tc.get("intermediate_size"), default=cls.intermediate_size)),
+            "vocab_size": int(_pick(tc.get("vocab_size"), default=cls.vocab_size)),
+            "tie_word_embeddings": bool(
+                _pick(tc.get("tie_word_embeddings"), raw.get("tie_word_embeddings"), default=False)
+            ),
             "num_hidden_layers": num_layers,
             "full_attention_interval": full_interval,
             "max_position_embeddings": max_pos,
-            "rms_norm_eps": float(tc.get("rms_norm_eps", cls.rms_norm_eps)),
-            "num_attention_heads": int(tc.get("num_attention_heads", cls.num_attention_heads)),
-            "num_key_value_heads": int(tc.get("num_key_value_heads", cls.num_key_value_heads)),
-            "head_dim": int(tc.get("head_dim", cls.head_dim)),
+            "rms_norm_eps": float(_pick(tc.get("rms_norm_eps"), default=cls.rms_norm_eps)),
+            "num_attention_heads": int(_pick(tc.get("num_attention_heads"), default=cls.num_attention_heads)),
+            "num_key_value_heads": int(_pick(tc.get("num_key_value_heads"), default=cls.num_key_value_heads)),
+            "head_dim": int(_pick(tc.get("head_dim"), default=cls.head_dim)),
             "partial_rotary_factor": float(
-                rope.get("partial_rotary_factor", tc.get("partial_rotary_factor", cls.partial_rotary_factor))
+                _pick(
+                    rope.get("partial_rotary_factor"),
+                    tc.get("partial_rotary_factor"),
+                    default=cls.partial_rotary_factor,
+                )
             ),
-            "rope_theta": float(rope.get("rope_theta", tc.get("rope_theta", cls.rope_theta))),
-            "linear_num_key_heads": int(tc.get("linear_num_key_heads", cls.linear_num_key_heads)),
-            "linear_num_value_heads": int(tc.get("linear_num_value_heads", cls.linear_num_value_heads)),
-            "linear_key_head_dim": int(tc.get("linear_key_head_dim", cls.linear_key_head_dim)),
-            "linear_value_head_dim": int(tc.get("linear_value_head_dim", cls.linear_value_head_dim)),
-            "linear_conv_kernel_dim": int(tc.get("linear_conv_kernel_dim", cls.linear_conv_kernel_dim)),
+            "rope_theta": float(
+                _pick(rope.get("rope_theta"), tc.get("rope_theta"), default=cls.rope_theta)
+            ),
+            "linear_num_key_heads": int(_pick(tc.get("linear_num_key_heads"), default=cls.linear_num_key_heads)),
+            "linear_num_value_heads": int(_pick(tc.get("linear_num_value_heads"), default=cls.linear_num_value_heads)),
+            "linear_key_head_dim": int(_pick(tc.get("linear_key_head_dim"), default=cls.linear_key_head_dim)),
+            "linear_value_head_dim": int(_pick(tc.get("linear_value_head_dim"), default=cls.linear_value_head_dim)),
+            "linear_conv_kernel_dim": int(_pick(tc.get("linear_conv_kernel_dim"), default=cls.linear_conv_kernel_dim)),
             "num_nextn_predict_layers": int(mtp_layers),
             "max_len": max_len,
             "kv_block": kv_block,

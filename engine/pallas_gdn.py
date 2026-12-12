@@ -5,8 +5,11 @@ exp_g/beta in 1D SMEM) are supplied by XLA so Pallas:
 - Never emits any `hist` tensor (avoiding Mosaic 8-sublane BlockSpec violations).
 - Uses strictly identical `exp_g`/`beta` and `rec_prec` ("f32" | "bf16") as
   `gdn_recurrent_xla` and `gdn_replay` (zero Phase B -> Phase D drift).
-- Shares a single `k` transpose and `[k, q, 0...]` MXU pack per QK head across
-  all `gqa_gdn` value heads in `grid = (B, H_qk_local)`.
+- Declares `dimension_semantics=("parallel", "parallel")` on `grid = (B, H_qk_local)`
+  so Mosaic pipelines double-buffered DMA across independent QK groups.
+- In `rec_prec="f32"`, uses exact single-pass VPU fp32 contractions with shared
+  `kmat`/`qmat` per QK group (avoiding 6x emulated bf16 MXU passes on TPU v5e);
+  in `rec_prec="bf16"`, uses fused MXU `[k, q, 0...] @ S_h`.
 - Computes exact rank-1 output correction `o_t = qS_old + (q_t . k_t) * delta_t`
   and fuses `gdn_rmsnorm_gated` (`w * norm(o) * silu(z)` without `+1.0`).
 - Omits `ns_ref` completely when `hist=True` (zero state write-back DMA) and
@@ -88,9 +91,14 @@ def _gdn_kernel(
         z_t_grp = _row(z_blk, t)  # [1, gqa_gdn * hd_gdn]
 
         # Shared across all gqa_gdn value heads belonging to QK head g_idx
-        kq_mat = _pack_kq_8(k_t, q_t)  # [8, hd_gdn]
         kmat = _colmat(k_t, hd_gdn)  # [hd_gdn, hd_gdn]
         qk_dot = jnp.sum(q_t * k_t, axis=1, keepdims=True)  # [1, 1]
+        if rec_prec == "bf16":
+            kq_mat_bf16 = _pack_kq_8(k_t, q_t).astype(jnp.bfloat16)
+            qmat = None
+        else:
+            kq_mat_bf16 = None
+            qmat = _colmat(q_t, hd_gdn)
 
         outs_j = []
         for j in range(gqa_gdn):
@@ -101,22 +109,17 @@ def _gdn_kernel(
             # 1. Selective decay (forget gate)
             s_h = states[j] * eg
 
-            # 2. Fused MXU read: row 0 = k_t^T S_old, row 1 = q_t^T S_old
+            # 2. Read k_t^T S_old and q_t^T S_old
             if rec_prec == "bf16":
-                prod = jnp.matmul(
-                    kq_mat.astype(jnp.bfloat16),
-                    s_h.astype(jnp.bfloat16),
-                    preferred_element_type=f32,
-                )
+                assert kq_mat_bf16 is not None
+                prod = jnp.matmul(kq_mat_bf16, s_h.astype(jnp.bfloat16), preferred_element_type=f32)
+                k_s = _row(prod, 0)
+                q_s_old = _row(prod, 1)
             else:
-                prod = jnp.matmul(
-                    kq_mat,
-                    s_h,
-                    preferred_element_type=f32,
-                    precision=lax.Precision.HIGHEST,
-                )
-            k_s = _row(prod, 0)  # [1, hd_gdn]
-            q_s_old = _row(prod, 1)  # [1, hd_gdn]
+                # Single-pass IEEE fp32 VPU contractions (avoids 6x bf16-emulated MXU passes on v5e)
+                assert qmat is not None
+                k_s = jnp.sum(s_h * kmat, axis=0, keepdims=True)
+                q_s_old = jnp.sum(s_h * qmat, axis=0, keepdims=True)
 
             # 3. Delta-rule rank-1 update in VPU
             lo = j * hd_gdn
@@ -145,7 +148,6 @@ def _gdn_kernel(
             ns_ref[j] = states[j]
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "rec_prec", "hist", "interpret"))
 def pallas_gdn_core(
     q: jax.Array,
     k: jax.Array,
@@ -162,6 +164,10 @@ def pallas_gdn_core(
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Run Gated DeltaNet recurrent core + gated RMSNorm in Pallas for T <= 8.
+
+    Note: Deliberately NOT decorated with @jax.jit because pl.pallas_call already wraps
+    its lowering with inline=True; omitting outer @jax.jit avoids nested pjit inside
+    shard_map/superblock_forward and preserves direct input_output_aliases.
 
     Args:
         q: Post-silu, post-l2norm scaled queries, shape [B, T, H_qk_local, hd_gdn] (fp32).
@@ -182,6 +188,8 @@ def pallas_gdn_core(
     """
     if rec_prec not in ("f32", "bf16"):
         raise ValueError(f"rec_prec must be 'f32' or 'bf16', got {rec_prec!r}")
+    if q.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"Expected 4D q and v tensors, got q.shape={q.shape}, v.shape={v.shape}")
 
     bsz, t_len, h_qk_local, hd_gdn = q.shape
     h_v_local = v.shape[2]
@@ -189,8 +197,22 @@ def pallas_gdn_core(
         raise ValueError(f"pallas_gdn_core supports 1 <= T <= {_SUBLANE_PAD}, got T={t_len}")
     if h_v_local % h_qk_local != 0:
         raise ValueError(f"h_v_local ({h_v_local}) must be divisible by h_qk_local ({h_qk_local})")
-    if not interpret:
-        assert hd_gdn % 128 == 0, f"TPU Mosaic requires hd_gdn % 128 == 0, got {hd_gdn}"
+    if not interpret and hd_gdn % 128 != 0:
+        raise ValueError(f"TPU Mosaic requires hd_gdn % 128 == 0, got {hd_gdn}")
+
+    # Validate exact input shapes before flattening exp_g/beta into 1D SMEM
+    if k.shape != (bsz, t_len, h_qk_local, hd_gdn):
+        raise ValueError(f"Expected k.shape == {(bsz, t_len, h_qk_local, hd_gdn)}, got {k.shape}")
+    if v.shape != (bsz, t_len, h_v_local, hd_gdn) or z.shape != (bsz, t_len, h_v_local, hd_gdn):
+        raise ValueError(f"Expected v/z shape {(bsz, t_len, h_v_local, hd_gdn)}, got v={v.shape}, z={z.shape}")
+    if state.shape != (bsz, h_v_local, hd_gdn, hd_gdn):
+        raise ValueError(f"Expected state.shape == {(bsz, h_v_local, hd_gdn, hd_gdn)}, got {state.shape}")
+    if gdn_norm.shape != (hd_gdn,):
+        raise ValueError(f"Expected gdn_norm.shape == {(hd_gdn,)}, got {gdn_norm.shape}")
+    if exp_g.shape != (bsz, t_len, h_v_local) or beta.shape != (bsz, t_len, h_v_local):
+        raise ValueError(
+            f"Expected exp_g/beta shape {(bsz, t_len, h_v_local)}, got exp_g={exp_g.shape}, beta={beta.shape}"
+        )
 
     gqa_gdn = h_v_local // h_qk_local
     pad_t = _SUBLANE_PAD - t_len
@@ -228,6 +250,7 @@ def pallas_gdn_core(
 
     y_shape = jax.ShapeDtypeStruct((bsz, h_qk_local, _SUBLANE_PAD, gqa_gdn * hd_gdn), z.dtype)
     y_spec = _bg_spec(_SUBLANE_PAD, gqa_gdn * hd_gdn)
+    compiler_params = pltpu.CompilerParams(dimension_semantics=("parallel", "parallel"))
 
     kern = functools.partial(
         _gdn_kernel,
@@ -247,6 +270,7 @@ def pallas_gdn_core(
             out_shape=y_shape,
             in_specs=in_specs,
             out_specs=y_spec,
+            compiler_params=compiler_params,
             interpret=interpret,
         )(q_in, k_in, v_in, z_in, s_in, onorm_in, exp_g_smem, beta_smem)
         new_state = state.astype(f32)
@@ -260,6 +284,7 @@ def pallas_gdn_core(
             in_specs=in_specs,
             out_specs=(y_spec, s_spec),
             input_output_aliases={4: 1},
+            compiler_params=compiler_params,
             interpret=interpret,
         )(q_in, k_in, v_in, z_in, s_in, onorm_in, exp_g_smem, beta_smem)
         new_state = s_out.reshape(bsz, h_v_local, hd_gdn, hd_gdn)

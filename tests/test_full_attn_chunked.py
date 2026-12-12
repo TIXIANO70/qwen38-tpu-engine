@@ -239,3 +239,84 @@ def test_prefill_boundary_pos_plus_t_gt_max_len_preserves_prior_tokens(kv_dtype:
     tol = 2.5e-2 if kv_dtype == "int8" else 1e-4
     np.testing.assert_allclose(np.asarray(out2[:16]), ref2[:16], rtol=tol, atol=tol)
     np.testing.assert_array_equal(np.asarray(out2[16:]), 0.0)
+
+
+@pytest.mark.parametrize("kv_dtype", ["bf16", "int8"])
+def test_full_attn_real_bf16_scan_256_oob_clamp_and_tpu_export(kv_dtype: str) -> None:
+    """Exercise real bfloat16, lax.scan (T=256), P0-3 OOB end_pos clamp, all-zero int8 pack,
+    use_dynamic_slice=True with T=4, and TPU MLIR export of lax.scan(while_loop)."""
+    import jax
+
+    cfg = Cfg(
+        hidden_size=64,
+        intermediate_size=128,
+        vocab_size=256,
+        num_hidden_layers=4,
+        full_attention_interval=4,
+        max_position_embeddings=256,
+        num_attention_heads=4,
+        num_key_value_heads=1,  # exercises strict 1D h_kv==1 fast-path (P0-1)
+        head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        max_len=256,
+        kv_block=32,
+        snap_chunk=64,
+        kv_dtype=kv_dtype,
+    )
+    loc = cfg.local(n_kv=1, n_rep=1)
+    rng = np.random.default_rng(314)
+
+    # 1. All-zero int8 pack must produce finite zeros
+    z_k = jnp.zeros((4, 1, 32), dtype=jnp.bfloat16)
+    kv_z, ks_z, vs_z = pack_kv_int8(z_k, z_k)
+    k_zu, v_zu = unpack_kv_int8(kv_z, ks_z, vs_z, out_dtype=jnp.bfloat16)
+    assert jnp.all(jnp.isfinite(k_zu)) and jnp.all(k_zu == 0)
+    assert jnp.all(jnp.isfinite(v_zu)) and jnp.all(v_zu == 0)
+
+    # 2. Real bfloat16 prefill T=256 (triggers lax.scan over 2 Q-chunks of 128) with valid_len=190
+    q256 = rng.standard_normal((256, loc.h_q_local, loc.head_dim)).astype(np.float32)
+    k256 = rng.standard_normal((256, loc.h_kv_local, loc.head_dim)).astype(np.float32)
+    v256 = rng.standard_normal((256, loc.h_kv_local, loc.head_dim)).astype(np.float32)
+    cache = init_kv_cache(loc, dtype=jnp.bfloat16)
+    cache = update_kv_cache(
+        cache, jnp.asarray(k256, dtype=jnp.bfloat16), jnp.asarray(v256, dtype=jnp.bfloat16), pos=0, valid_len=190, kv_dtype=kv_dtype
+    )
+    out256 = full_attn_attend_row(jnp.asarray(q256, dtype=jnp.bfloat16), cache, pos=0, valid_len=190, loc=loc)
+    ref256 = _dense_causal_attention(q256, k256[:190], v256[:190], pos=0, valid_len=190)
+    assert jnp.all(jnp.isfinite(out256))
+    np.testing.assert_array_equal(np.asarray(out256[190:]), 0.0)
+    tol = 3.5e-2 if kv_dtype == "int8" else 2.0e-2
+    np.testing.assert_allclose(np.asarray(out256[:190]), ref256[:190], rtol=tol, atol=tol)
+
+    # 3. Verify T=4 use_dynamic_slice=True (MTP verify fast-path) at pos=190
+    q4 = rng.standard_normal((4, loc.h_q_local, loc.head_dim)).astype(np.float32)
+    k4 = rng.standard_normal((4, loc.h_kv_local, loc.head_dim)).astype(np.float32)
+    v4 = rng.standard_normal((4, loc.h_kv_local, loc.head_dim)).astype(np.float32)
+    cache = update_kv_cache(
+        cache, jnp.asarray(k4, dtype=jnp.bfloat16), jnp.asarray(v4, dtype=jnp.bfloat16), pos=190, valid_len=4, kv_dtype=kv_dtype, use_dynamic_slice=True
+    )
+    out4 = full_attn_attend_row(jnp.asarray(q4, dtype=jnp.bfloat16), cache, pos=190, valid_len=4, loc=loc)
+    ref4 = _dense_causal_attention(
+        q4, np.concatenate([k256[:190], k4], axis=0), np.concatenate([v256[:190], v4], axis=0), pos=190, valid_len=4
+    )
+    np.testing.assert_allclose(np.asarray(out4), ref4, rtol=tol, atol=tol)
+
+    # 4. P0-3 clamp: pos + valid_len > max_len (pos=248, valid_len=16 > max_len=256) must NOT wrap or NaN
+    q16 = jnp.asarray(rng.standard_normal((16, loc.h_q_local, loc.head_dim)).astype(np.float32), dtype=jnp.bfloat16)
+    out_oob = full_attn_attend_row(q16, cache, pos=248, valid_len=16, loc=loc)
+    assert jnp.all(jnp.isfinite(out_oob))
+    np.testing.assert_array_equal(np.asarray(out_oob[8:]), 0.0)  # slots >= 256 cleanly masked
+
+    # 5. Verify TPU MLIR lowering of lax.scan(while_loop) with 1D h_kv==1 fast-path
+    q_spec = jax.ShapeDtypeStruct((256, loc.h_q_local, loc.head_dim), jnp.bfloat16)
+    c_spec = jax.tree_util.tree_map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), cache)
+    i32 = jax.ShapeDtypeStruct((), jnp.int32)
+    exported = jax.export.export(
+        jax.jit(lambda q_in, c_in, p_in, v_in: full_attn_attend_row(q_in, c_in, p_in, v_in, loc)),
+        platforms=("tpu",),
+    )(q_spec, c_spec, i32, i32)
+    assert "stablehlo.while" in exported.mlir_module()
+

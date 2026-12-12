@@ -468,14 +468,14 @@ parity = [
 
 [package.metadata]
 requires-dist = [
-    { name = "flatbuffers", specifier = ">=24.0" },
+    { name = "flatbuffers", specifier = ">=24.0,<28" },
     { name = "jax", specifier = ">=0.10.2,<0.11" },
     { name = "jax", extras = ["tpu"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tpu'", specifier = "==0.10.2" },
-    { name = "jinja2", specifier = ">=3.1" },
-    { name = "libtpu", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tpu'", specifier = "==0.0.42.*" },
-    { name = "ml-dtypes", specifier = ">=0.5" },
-    { name = "numpy", specifier = ">=2.0" },
-    { name = "tokenizers", specifier = ">=0.21" },
+    { name = "jinja2", specifier = ">=3.1,<4" },
+    { name = "libtpu", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tpu'", specifier = "==0.0.42.*", index = "https://storage.googleapis.com/jax-releases/libtpu_releases.html" },
+    { name = "ml-dtypes", specifier = ">=0.5,<1" },
+    { name = "numpy", specifier = ">=2.0,<3" },
+    { name = "tokenizers", specifier = ">=0.21,<1" },
 ]
 provides-extras = ["tpu"]
 

@@ -17,6 +17,9 @@ from engine.model import (
     gdn_replay,
     gdn_rmsnorm_gated,
     init_gdn_state,
+    init_superblock_caches,
+    superblock_forward,
+    superblock_forward_rows,
 )
 from engine.pallas_gdn import pallas_gdn_core
 from engine.weights import init_random_params
@@ -140,15 +143,173 @@ def test_pallas_gdn_interpret_matches_xla(bsz: int, t_len: int, hd: int, rec_pre
         np.testing.assert_array_equal(np.asarray(s_pal), np.asarray(s0))
         np.testing.assert_array_equal(np.asarray(s_xla), np.asarray(s0))
 
-    tol = 2e-2 if rec_prec == "bf16" else 1e-4
-    np.testing.assert_allclose(np.asarray(y_pal.astype(jnp.float32)), np.asarray(y_xla.astype(jnp.float32)), rtol=tol, atol=tol)
-    np.testing.assert_allclose(np.asarray(s_pal), np.asarray(s_xla), rtol=tol, atol=tol)
+    tol_y = 2e-2 if rec_prec == "bf16" else 1e-4
+    tol_s = 1e-3 if rec_prec == "bf16" else 1e-4
+    np.testing.assert_allclose(np.asarray(y_pal.astype(jnp.float32)), np.asarray(y_xla.astype(jnp.float32)), rtol=tol_y, atol=tol_y)
+    np.testing.assert_allclose(np.asarray(s_pal), np.asarray(s_xla), rtol=tol_s, atol=tol_s)
 
 
-def test_pallas_gdn_tpu_alignment_guard() -> None:
+def test_pallas_gdn_tpu_alignment_guard_and_shape_validation() -> None:
     q, k, v, z, _, exp_g, beta, s0, onorm = _sample_gdn_inputs(bsz=1, t_len=4, h_qk=2, h_v=6, hd=8)
-    with pytest.raises(AssertionError, match="hd_gdn % 128 == 0"):
+    with pytest.raises(ValueError, match="hd_gdn % 128 == 0"):
         pallas_gdn_core(q, k, v, z, s0, onorm, exp_g, beta, interpret=False)
+    # Transposed exp_g [B, H_v, T] must be rejected instead of silently mis-indexing SMEM
+    with pytest.raises(ValueError, match="exp_g/beta shape"):
+        pallas_gdn_core(q, k, v, z, s0, onorm, jnp.swapaxes(exp_g, 1, 2), beta, interpret=True)
+
+
+def test_pallas_gdn_gqa1_and_mosaic_tpu_mlir_export() -> None:
+    """Verify gqa_gdn==1 path in interpret=True AND real TPU Mosaic MLIR lowering via jax.export."""
+    q, k, v, z, _, exp_g, beta, s0, onorm = _sample_gdn_inputs(bsz=1, t_len=4, h_qk=2, h_v=2, hd=8, seed=7)
+    y_pal, s_pal = pallas_gdn_core(q, k, v, z, s0, onorm, exp_g, beta, rec_prec="f32", hist=False, interpret=True)
+    c_xla, s_xla = gdn_recurrent_xla(q, k, v, exp_g, beta, s0, rec_prec="f32", hist=False)
+    y_xla = gdn_rmsnorm_gated(c_xla, z, onorm, eps=1e-6)
+    np.testing.assert_allclose(np.asarray(y_pal), np.asarray(y_xla), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(s_pal), np.asarray(s_xla), rtol=1e-4, atol=1e-4)
+
+    # Verify real TPU Mosaic MLIR lowering (hd_gdn=128, interpret=False) without physical TPU
+    shapes = (
+        jax.ShapeDtypeStruct((1, 4, 2, 128), jnp.float32),
+        jax.ShapeDtypeStruct((1, 4, 2, 128), jnp.float32),
+        jax.ShapeDtypeStruct((1, 4, 6, 128), jnp.float32),
+        jax.ShapeDtypeStruct((1, 4, 6, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 6, 128, 128), jnp.float32),
+        jax.ShapeDtypeStruct((128,), jnp.float32),
+        jax.ShapeDtypeStruct((1, 4, 6), jnp.float32),
+        jax.ShapeDtypeStruct((1, 4, 6), jnp.float32),
+    )
+    for rp, hist in (("f32", False), ("f32", True), ("bf16", False)):
+        fn = lambda *args, _rp=rp, _h=hist: pallas_gdn_core(*args, rec_prec=_rp, hist=_h, interpret=False)
+        exported = jax.export.export(jax.jit(fn), platforms=("tpu",))(*shapes)
+        assert "tpu_custom_call" in exported.mlir_module()
+
+
+def test_gdn_valid_len_zero_and_conv_hist_dtype_preservation() -> None:
+    """Verify P0-5: conv_hist preserves conv_state.dtype even when x_norm is fp32 and valid_len==0 is bit-exact."""
+    cfg = Cfg(
+        hidden_size=32,
+        intermediate_size=64,
+        vocab_size=128,
+        num_hidden_layers=4,
+        full_attention_interval=4,
+        max_position_embeddings=256,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=6,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        max_len=256,
+        kv_block=64,
+        snap_chunk=64,
+    )
+    loc = cfg.local(n_kv=1, n_rep=1)
+    params, _ = init_random_params(cfg, seed=15, has_mtp=False)
+    p = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), params["blocks"][0]["gdn"][0])
+    rng = np.random.default_rng(16)
+    s0 = init_gdn_state(loc, conv_dtype=jnp.bfloat16)
+    s0 = {
+        "conv": jnp.asarray(rng.standard_normal(s0["conv"].shape).astype(np.float32), dtype=jnp.bfloat16),
+        "rec": jnp.asarray(rng.standard_normal(s0["rec"].shape).astype(np.float32) * 0.2),
+    }
+    x_f32 = jnp.asarray(rng.standard_normal((4, 32)).astype(np.float32))
+
+    # valid_len=0 must leave conv_state and rec_state bit-exact
+    _, st0, _ = gdn_layer_forward(x_f32, p, s0, valid_len=0, loc=loc, mode="recurrent")
+    assert st0["conv"].dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(st0["conv"]), np.asarray(s0["conv"]))
+    np.testing.assert_array_equal(np.asarray(st0["rec"]), np.asarray(s0["rec"]))
+
+    # hist=True with fp32 x_norm and bf16 conv_state must return bf16 conv_hist & conv_replay
+    _, _, kin = gdn_layer_forward(x_f32, p, s0, valid_len=4, loc=loc, mode="recurrent", hist=True)
+    assert kin is not None and kin["conv_hist"].dtype == jnp.bfloat16
+    assert conv_replay(kin["conv_hist"], n_keep=2, conv_k=loc.conv_k).dtype == jnp.bfloat16
+
+
+@pytest.mark.parametrize("t_len", [1, 4])
+@pytest.mark.parametrize("hist", [False, True])
+def test_superblock_forward_rows_matches_independent_single_rows(t_len: int, hist: bool) -> None:
+    """Verify P1-1 batched [B, T, D] superblock_forward_rows matches B single-row calls."""
+    cfg = Cfg(
+        hidden_size=32,
+        intermediate_size=64,
+        vocab_size=128,
+        num_hidden_layers=4,
+        full_attention_interval=4,
+        max_position_embeddings=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        max_len=128,
+        kv_block=32,
+        snap_chunk=64,
+        kv_dtype="int8",
+        gdn_backend="pallas",
+        gdn_rec_prec="f32",
+    )
+    loc = cfg.local(n_kv=1, n_rep=1)
+    params, _ = init_random_params(cfg, seed=88, has_mtp=False)
+    blk_p = jax.tree_util.tree_map(lambda a: jnp.asarray(a), params["blocks"][0])
+
+    bsz = 3
+    rng = np.random.default_rng(44 + t_len)
+    x_b = jnp.asarray(rng.standard_normal((bsz, t_len, 32)).astype(np.float32), dtype=jnp.bfloat16)
+    positions = jnp.asarray([0, 5, 11], dtype=jnp.int32)
+    valid_lens = jnp.asarray([t_len] * bsz, dtype=jnp.int32)
+
+    kv_list, gdn_rows_by_seq = [], []
+    for _ in range(bsz):
+        kv_i, gdns_i = init_superblock_caches(loc, dtype=jnp.bfloat16)
+        kv_list.append(kv_i)
+        gdn_rows_by_seq.append(gdns_i)
+    # Transpose [B][gdn_per_block] -> [gdn_per_block][B]
+    gdn_per_layer = [[gdn_rows_by_seq[b][l] for b in range(bsz)] for l in range(loc.gdn_per_block)]
+
+    out_b, kvs_b, gdns_b, kins_b = superblock_forward_rows(
+        x_b,
+        blk_p,
+        kv_list,
+        gdn_per_layer,
+        positions,
+        valid_lens,
+        loc,
+        hist=hist,
+        use_dynamic_slice=True,
+        interpret=True,
+    )
+
+    for b in range(bsz):
+        out_ref, kv_ref, gdns_ref, kins_ref = superblock_forward(
+            x_b[b],
+            blk_p,
+            kv_list[b],
+            gdn_rows_by_seq[b],
+            positions[b],
+            valid_lens[b],
+            loc,
+            mode="recurrent",
+            hist=hist,
+            use_dynamic_slice=True,
+            interpret=True,
+        )
+        np.testing.assert_allclose(
+            np.asarray(out_b[b].astype(jnp.float32)), np.asarray(out_ref.astype(jnp.float32)), rtol=2e-2, atol=2e-2
+        )
+        np.testing.assert_array_equal(np.asarray(kvs_b[b]["kv"]), np.asarray(kv_ref["kv"]))
+        for l_idx in range(loc.gdn_per_block):
+            np.testing.assert_allclose(
+                np.asarray(gdns_b[l_idx][b]["rec"]), np.asarray(gdns_ref[l_idx]["rec"]), rtol=1e-4, atol=1e-4
+            )
+            if hist:
+                assert kins_b is not None and kins_ref is not None
+                np.testing.assert_allclose(
+                    np.asarray(kins_b[l_idx][b]["k"]), np.asarray(kins_ref[l_idx]["k"]), rtol=1e-5, atol=1e-5
+                )
 
 
 @pytest.mark.parametrize("rec_prec", ["f32", "bf16"])

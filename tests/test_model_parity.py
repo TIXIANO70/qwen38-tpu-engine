@@ -298,3 +298,133 @@ def test_bf16_w8a16_and_int8_kv_quantization_parity_against_hf(
 
     rel_err = float(np.linalg.norm(jax_np - hf_logits) / np.linalg.norm(hf_logits))
     assert rel_err < max_rel_err, f"{weight_dtype}/{kv_dtype} rel_err={rel_err:.5f} >= {max_rel_err}"
+
+
+@pytest.mark.parity
+@pytest.mark.parametrize("weight_dtype", ["bf16", "w8a16"])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "int8"])
+def test_tp8_sharded_superblock_matches_tp1_via_load_weights(tmp_path, weight_dtype: str, kv_dtype: str) -> None:
+    """End-to-end TP=8 (Mesh 4x2) vs TP=1 parity through real SafeTensors + load_weights + shard_map.
+
+    Verifies all per-chip permutations (permute_gdn_qkv, permute_gdn_conv1d, fuse_and_permute_ba,
+    normalize_q_proj), 1D W8A16 scales, and strict 1D int8 KV cache under check_vma=False.
+    """
+    import json
+    import struct
+    from jax import lax
+    from jax.experimental import mesh_utils
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from engine.model import init_superblock_caches, superblock_forward
+    from engine.weights import load_weights
+
+    if len(jax.devices()) < 8:
+        pytest.skip("Requires 8 virtual CPU devices (XLA_FLAGS=--xla_force_host_platform_device_count=8)")
+
+    # Mini-model divisible by Mesh(4, 2) with H_kv=4 -> h_kv_local=1 (exercises P0-1 1D fast-path!)
+    cfg = Cfg(
+        hidden_size=64,
+        intermediate_size=128,
+        vocab_size=256,
+        tie_word_embeddings=False,
+        num_hidden_layers=4,
+        full_attention_interval=4,
+        max_position_embeddings=128,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=16,
+        partial_rotary_factor=0.25,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        num_nextn_predict_layers=0,
+        max_len=128,
+        kv_block=32,
+        snap_chunk=64,
+        weight_dtype=weight_dtype,
+        kv_dtype=kv_dtype,
+        quant_min_size=0,
+        gdn_chunk_prec="default",
+    )
+
+    # Save synthetic HF-layout checkpoint to disk and load for BOTH TP=1 and TP=8
+    from tests.test_weights_loader import _build_hf_tensors, _write_safetensors
+
+    tensors = _build_hf_tensors(cfg, prefix="model.language_model.", include_visual=False, include_mtp=False, seed=21)
+    _write_safetensors(tmp_path / "model.safetensors", tensors)
+
+    mesh_1 = Mesh(mesh_utils.create_device_mesh((1, 1), devices=jax.devices()[:1]), ("kv", "rep"))
+    mesh_8 = Mesh(mesh_utils.create_device_mesh((4, 2), devices=jax.devices()[:8]), ("kv", "rep"))
+    p1, _ = load_weights(tmp_path, cfg, mesh=mesh_1, load_mtp=False)
+    p8, s8 = load_weights(tmp_path, cfg, mesh=mesh_8, load_mtp=False)
+
+    loc1 = cfg.local(n_kv=1, n_rep=1)
+    loc8 = cfg.local(n_kv=4, n_rep=2)
+    assert loc8.h_kv_local == 1
+
+    rng = np.random.default_rng(55)
+    t_len = 70  # crosses GDN chunk=64 boundary with gdn_chunk_prec="default"
+    x_np = (rng.standard_normal((t_len, cfg.hidden_size)).astype(np.float32) * 0.5).astype(ml_dtypes.bfloat16)
+
+    # TP=1 reference
+    kv1, gdns1 = init_superblock_caches(loc1, dtype=jnp.bfloat16)
+    y1, _, _, _ = superblock_forward(
+        jnp.asarray(x_np), p1["blocks"][0], kv1, gdns1, pos=0, valid_len=t_len, loc=loc1, mode="chunked"
+    )
+
+    # TP=8 sharded super-block via shard_map(..., check_vma=False)
+    kv8_spec = (
+        {"kv": P("kv", None, None), "ks": P("kv"), "vs": P("kv")}
+        if kv_dtype == "int8"
+        else {"k": P("kv", None, None), "v": P("kv", None, None)}
+    )
+    gdn8_spec = [{"conv": P(None, ("kv", "rep")), "rec": P(("kv", "rep"), None, None)} for _ in range(loc8.gdn_per_block)]
+
+    if kv_dtype == "int8":
+        kv8 = {
+            "kv": jax.device_put(jnp.zeros((cfg.num_key_value_heads, cfg.max_len, cfg.head_dim // 2), jnp.int32), NamedSharding(mesh_8, kv8_spec["kv"])),
+            "ks": jax.device_put(jnp.zeros((cfg.num_key_value_heads * cfg.max_len,), jnp.float32), NamedSharding(mesh_8, kv8_spec["ks"])),
+            "vs": jax.device_put(jnp.zeros((cfg.num_key_value_heads * cfg.max_len,), jnp.float32), NamedSharding(mesh_8, kv8_spec["vs"])),
+        }
+    else:
+        kv8 = {
+            "k": jax.device_put(jnp.zeros((cfg.num_key_value_heads, cfg.max_len, cfg.head_dim), jnp.bfloat16), NamedSharding(mesh_8, kv8_spec["k"])),
+            "v": jax.device_put(jnp.zeros((cfg.num_key_value_heads, cfg.max_len, cfg.head_dim), jnp.bfloat16), NamedSharding(mesh_8, kv8_spec["v"])),
+        }
+    gdns8 = [
+        {
+            "conv": jax.device_put(jnp.zeros((cfg.linear_conv_kernel_dim - 1, cfg.gdn_qkv_dim), jnp.bfloat16), NamedSharding(mesh_8, gdn8_spec[i]["conv"])),
+            "rec": jax.device_put(jnp.zeros((cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim), jnp.float32), NamedSharding(mesh_8, gdn8_spec[i]["rec"])),
+        }
+        for i in range(loc8.gdn_per_block)
+    ]
+
+    x8 = jax.device_put(jnp.asarray(x_np), NamedSharding(mesh_8, P()))
+
+    @jax.jit
+    def _run_tp8(x_in, blk_p, kv_in, g_in):
+        return jax.shard_map(
+            lambda x_l, bp_l, kv_l, g_l: superblock_forward(
+                x_l,
+                bp_l,
+                kv_l,
+                g_l,
+                pos=0,
+                valid_len=t_len,
+                loc=loc8,
+                tp_reduce=lambda y: lax.psum(y, ("kv", "rep")),
+                mode="chunked",
+            )[:3],
+            mesh=mesh_8,
+            in_specs=(P(), s8["blocks"][0], kv8_spec, gdn8_spec),
+            out_specs=(P(), kv8_spec, gdn8_spec),
+            check_vma=False,
+        )(x_in, blk_p, kv_in, g_in)
+
+    y8, _, _ = _run_tp8(x8, p8["blocks"][0], kv8, gdns8)
+    y1_f = np.asarray(y1.astype(jnp.float32))
+    y8_f = np.asarray(y8.astype(jnp.float32))
+    rel_err = float(np.linalg.norm(y8_f - y1_f) / np.linalg.norm(y1_f))
+    assert rel_err < 2.5e-2, f"TP=8 vs TP=1 ({weight_dtype}/{kv_dtype}) rel_err={rel_err:.5f}"
+

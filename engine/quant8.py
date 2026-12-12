@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
+from jax import lax
 from jax.sharding import PartitionSpec as P
 
 DEFAULT_MIN_SIZE = 1 << 20
@@ -31,6 +32,8 @@ SKIP_KEYS = frozenset(
         "conv1d",
         "A_log",
         "dt_bias",
+        "ln1",
+        "ln2",
     }
 )
 
@@ -126,7 +129,7 @@ def quantize_tree_host(
             elif is_q8(v):
                 out_p[k] = v
                 out_s[k] = expand_specs(v, sp)
-            elif isinstance(v, (dict, list)):
+            elif isinstance(v, (dict, list, tuple)):
                 out_p[k], out_s[k] = quantize_tree_host(v, sp, min_size=min_size)
             elif eligible(k, v, sp, min_size=min_size):
                 ax = scale_axis(sp)
@@ -138,9 +141,11 @@ def quantize_tree_host(
                 out_s[k] = sp
         return out_p, out_s
 
-    if isinstance(tree, list) and isinstance(spec_tree, list):
+    if isinstance(tree, (list, tuple)) and isinstance(spec_tree, (list, tuple)):
         pairs = [quantize_tree_host(a, b, min_size=min_size) for a, b in zip(tree, spec_tree, strict=True)]
-        return [p for p, _ in pairs], [s for _, s in pairs]
+        seq_t = type(tree)
+        spec_t = type(spec_tree)
+        return seq_t(p for p, _ in pairs), spec_t(s for _, s in pairs)
 
     return tree, spec_tree
 
@@ -159,8 +164,8 @@ def expand_specs(tree: Any, spec_tree: Any) -> Any:
         return {"q": spec_tree, "s_row": scale_spec_1d(spec_tree, axis=0)}
     if isinstance(tree, dict) and isinstance(spec_tree, dict):
         return {k: expand_specs(tree[k], spec_tree[k]) for k in tree}
-    if isinstance(tree, list) and isinstance(spec_tree, list):
-        return [expand_specs(a, b) for a, b in zip(tree, spec_tree, strict=True)]
+    if isinstance(tree, (list, tuple)) and isinstance(spec_tree, (list, tuple)):
+        return type(spec_tree)(expand_specs(a, b) for a, b in zip(tree, spec_tree, strict=True))
     return spec_tree
 
 
@@ -168,15 +173,20 @@ def linear(x: jax.Array, w: jax.Array | dict[str, jax.Array]) -> jax.Array:
     """Compute x @ W supporting both dense bf16/fp32 weights and 1D-scaled W8A16 dicts.
 
     Accumulates matmul in float32 and returns x.dtype without global tree dequantization.
+    Casts activations to bfloat16 on W8A16 branches to avoid fp32 weight promotion in VMEM,
+    and enforces Precision.HIGHEST when both dense operands are float32.
     """
     if isinstance(w, dict):
         q_bf16 = w["q"].astype(jnp.bfloat16)
         if "s_col" in w:
-            out = jnp.matmul(x, q_bf16, preferred_element_type=jnp.float32) * w["s_col"]
+            out = jnp.matmul(x.astype(jnp.bfloat16), q_bf16, preferred_element_type=jnp.float32) * w["s_col"]
             return out.astype(x.dtype)
         x_scaled = (x.astype(jnp.float32) * w["s_row"]).astype(jnp.bfloat16)
         return jnp.matmul(x_scaled, q_bf16, preferred_element_type=jnp.float32).astype(x.dtype)
-    return jnp.matmul(x, w, preferred_element_type=jnp.float32).astype(x.dtype)
+    if x.dtype != w.dtype:
+        w = w.astype(x.dtype)
+    prec = lax.Precision.HIGHEST if x.dtype == jnp.float32 else lax.Precision.DEFAULT
+    return jnp.matmul(x, w, preferred_element_type=jnp.float32, precision=prec).astype(x.dtype)
 
 
 def count_bytes(tree: Any) -> int:
@@ -185,9 +195,9 @@ def count_bytes(tree: Any) -> int:
         return 0
     if is_q8(tree):
         scale_key = "s_col" if "s_col" in tree else "s_row"
-        return int(tree["q"].size) + int(tree[scale_key].size) * 4
+        return int(tree["q"].nbytes) + int(tree[scale_key].nbytes)
     if isinstance(tree, dict):
         return sum(count_bytes(v) for v in tree.values())
-    if isinstance(tree, list):
+    if isinstance(tree, (list, tuple)):
         return sum(count_bytes(v) for v in tree)
     return int(getattr(tree, "nbytes", 0))

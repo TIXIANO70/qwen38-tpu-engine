@@ -577,3 +577,138 @@ def test_load_weights_from_real_hf_qwen3_5_state_dict(tmp_path: Path) -> None:
     assert not is_q8(params["blocks"][0]["full"]["k_proj"])
     assert specs == expand_specs(params, param_specs(cfg, has_mtp=False))
 
+
+# ---------------------------------------------------------------------------
+# 5. Hardening & negative-path tests (SEC-001/002, P1-2/4, CAL-001/004/005)
+# ---------------------------------------------------------------------------
+
+
+def test_safetensors_path_traversal_blocked_and_hf_symlink_preserved(tmp_path: Path) -> None:
+    # 1. Reject traversal ("../..") and absolute paths in weight_map
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    outside = tmp_path / "secret.safetensors"
+    _write_safetensors(outside, {"x": np.ones((2, 2), dtype=np.float32)})
+
+    for bad_rel in ("../secret.safetensors", str(outside), "sub/\x00bad.safetensors"):
+        (ckpt / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"x": bad_rel}}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="Unsafe|Invalid|escapes"):
+            SafeTensorsMmap(ckpt)
+
+    # 2. Preserve legitimate HuggingFace Hub symlinks (snapshots/rev/shard -> ../../blobs/sha256)
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    blob_file = blobs / "deadbeef"
+    _write_safetensors(blob_file, {"w": np.arange(4, dtype=np.float32).reshape(2, 2)})
+    snap = tmp_path / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "model-00001.safetensors").symlink_to(blob_file)
+    (snap / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001.safetensors"}}), encoding="utf-8"
+    )
+    with SafeTensorsMmap(snap) as reader:
+        np.testing.assert_array_equal(reader.read_tensor("w"), np.arange(4, dtype=np.float32).reshape(2, 2))
+
+
+def test_safetensors_corrupt_headers_empty_file_overflow_and_post_close(tmp_path: Path) -> None:
+    # Empty 0-byte shard
+    empty = tmp_path / "empty.safetensors"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="Truncated or empty"):
+        SafeTensorsMmap(empty)
+
+    # Oversized header (> 100 MiB) must not leak raw 8-byte integer in error message
+    huge = tmp_path / "huge.safetensors"
+    huge.write_bytes(struct.pack("<Q", 0x4142434445464748) + b"{}")
+    with pytest.raises(ValueError, match="Invalid SafeTensors header size") as exc_info:
+        SafeTensorsMmap(huge)
+    assert str(0x4142434445464748) not in str(exc_info.value)
+
+    # Negative shape & int64 overflow shape
+    for bad_shape in ([-2, -2], [1 << 32, 1 << 32]):
+        p = tmp_path / "bad_shape.safetensors"
+        hdr = json.dumps({"t": {"dtype": "F32", "shape": bad_shape, "data_offsets": [0, 0]}}).encode("utf-8")
+        p.write_bytes(struct.pack("<Q", len(hdr)) + hdr)
+        with SafeTensorsMmap(p) as r:
+            with pytest.raises(ValueError, match="Invalid tensor shape|Byte length mismatch"):
+                r.read_tensor("t")
+
+    # Out-of-bounds data_offsets & read after close
+    oob = tmp_path / "oob.safetensors"
+    hdr = json.dumps({"t": {"dtype": "F32", "shape": [2], "data_offsets": [0, 64]}}).encode("utf-8")
+    oob.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 8)
+    with SafeTensorsMmap(oob) as r:
+        with pytest.raises(ValueError, match="Out-of-bounds"):
+            r.read_tensor("t")
+
+    good = tmp_path / "good.safetensors"
+    _write_safetensors(good, {"t": np.ones((2,), dtype=np.float32)})
+    reader = SafeTensorsMmap(good)
+    reader.close()
+    with pytest.raises(RuntimeError, match="already closed"):
+        reader.read_tensor("t")
+
+
+def test_cfg_null_json_gcd_and_validation_guards(tmp_path: Path) -> None:
+    cfg_nulls = {
+        "text_config": {
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "vocab_size": 256,
+            "num_hidden_layers": 4,
+            "full_attention_interval": 4,
+            "max_position_embeddings": 16384,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "rope_parameters": {"partial_rotary_factor": None, "rope_theta": None},
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "mtp_num_hidden_layers": None,
+        },
+        "tie_word_embeddings": True,
+    }
+    cfg = Cfg.from_hf_config(cfg_nulls, max_len=12288)
+    assert cfg.max_len == 12288
+    assert cfg.kv_block == 1024
+    assert cfg.snap_chunk == 4096
+    assert cfg.tie_word_embeddings is True
+    assert cfg.num_nextn_predict_layers == 1
+
+    bad_json = tmp_path / "config.json"
+    bad_json.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected JSON object"):
+        Cfg.from_hf_config(bad_json)
+
+    with pytest.raises(ValueError, match="num_nextn_predict_layers"):
+        _mini_cfg(num_nextn_predict_layers=2)
+    with pytest.raises(ValueError, match="rms_norm_eps"):
+        _mini_cfg(rms_norm_eps=0.0)
+    with pytest.raises(ValueError, match="rope_theta"):
+        _mini_cfg(rope_theta=-1.0)
+
+
+def test_tie_word_embeddings_reuses_handle_and_quant8_3d_tuple(tmp_path: Path) -> None:
+    cfg = _mini_cfg(tie_word_embeddings=True)
+    tensors = _build_hf_tensors(cfg, prefix="model.", include_visual=False, include_mtp=False)
+    del tensors["lm_head.weight"]
+    _write_safetensors(tmp_path / "model.safetensors", tensors)
+    params, _ = load_weights(tmp_path, cfg, mesh=None, tp_size=1, load_mtp=False)
+    assert params["lm_head"] is params["embed"]
+
+    # quant8 linear 3D [B, T, D] + mixed fp32 x W8A16 + tuple expand_specs/count_bytes
+    rng = np.random.default_rng(5)
+    w = rng.standard_normal((32, 48)).astype(np.float32) * 0.5
+    q_col = quantize_host_1d(w, axis=1)
+    q_jax = {"q": jnp.asarray(q_col["q"]), "s_col": jnp.asarray(q_col["s_col"])}
+    x3d_f32 = jnp.asarray(rng.standard_normal((2, 5, 32)).astype(np.float32))
+    out = linear(x3d_f32, q_jax)
+    assert out.shape == (2, 5, 48) and out.dtype == jnp.float32
+    assert expand_specs((q_col,), (P(None, ("kv", "rep")),)) == ({"q": P(None, ("kv", "rep")), "s_col": P(("kv", "rep"))},)
+    assert count_bytes((q_col,)) == q_col["q"].nbytes + q_col["s_col"].nbytes
+
+
