@@ -7,7 +7,7 @@
 ## English
 
 ### Status
-Completed **Phase 1** (config, `W8A16` 1D quantization, streaming `mmap` SafeTensors loader) and **Phase 2** (functional JAX model, parametrized Pallas GDN kernel with `interpret=True`, chunked `while_loop` Full Attention + 32-bit `int8` KV cache, and offline HuggingFace `Qwen3_5ForCausalLM` numerical parity).
+Completed **Phase 1** (config, `W8A16` 1D quantization, streaming `mmap` SafeTensors loader), **Phase 2** (functional JAX model, parametrized Pallas GDN kernel with `interpret=True`, chunked `while_loop` Full Attention + 32-bit `int8` KV cache, offline HuggingFace `Qwen3_5ForCausalLM` numerical parity, and TPU `v5e-8` hardening), and **Phase 3** (2D `("kv", "rep")` `Qwen38Engine`, on-chip `DeviceSampler` with chunked top-k/top-p, 3-phase speculative MTP `k=3` with exact `kin` rollback and mode-switch synchronization, and non-donating/donating SnapStore chunk hooks).
 
 ### Architecture Highlights
 - **Dual Weight Interface:** Exact `bf16` oracle (`6.881 GB/chip`) and per-channel `W8A16` (`3.815 GB/chip`) with 1D scales (`s_col`/`s_row`) and local `linear()` (no global `dequant_tree()`).
@@ -25,7 +25,7 @@ XLA_FLAGS=--xla_force_host_platform_device_count=8 uv run pytest tests/ -v
 ## Español
 
 ### Estado
-Completadas la **Fase 1** (configuración, cuantización `W8A16` 1D, cargador streaming `mmap` de SafeTensors) y la **Fase 2** (modelo funcional JAX, kernel Pallas GDN parametrizado con `interpret=True`, Full Attention con `while_loop` + KV `int8` 32-bit, y paridad numérica offline contra `Qwen3_5ForCausalLM` de HuggingFace).
+Completadas la **Fase 1** (configuración, cuantización `W8A16` 1D, cargador streaming `mmap` de SafeTensors), la **Fase 2** (modelo funcional JAX, kernel Pallas GDN parametrizado con `interpret=True`, Full Attention con `while_loop` + KV `int8` 32-bit, paridad numérica offline contra `Qwen3_5ForCausalLM` y hardening TPU `v5e-8`) y la **Fase 3** (`Qwen38Engine` en malla 2D `("kv", "rep")`, `DeviceSampler` on-chip con top-k/top-p por chunks, MTP especulativo `k=3` en 3 fases con rollback exacto vía `kin` y sincronización en `decode_rows`, y hooks `snapshot_chunk`/`restore_chunk` para SnapStore).
 
 ### Características Clave
 - **Interfaz Dual de Pesos:** Oráculo exacto `bf16` (`6.881 GB/chip`) y `W8A16` por canal (`3.815 GB/chip`) con escalas 1D (`s_col`/`s_row`) y `linear()` local sin `dequant_tree()` global.
