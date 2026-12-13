@@ -309,8 +309,6 @@ def test_tp8_sharded_superblock_matches_tp1_via_load_weights(tmp_path, weight_dt
     Verifies all per-chip permutations (permute_gdn_qkv, permute_gdn_conv1d, fuse_and_permute_ba,
     normalize_q_proj), 1D W8A16 scales, and strict 1D int8 KV cache under check_vma=False.
     """
-    import json
-    import struct
     from jax import lax
     from jax.experimental import mesh_utils
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P

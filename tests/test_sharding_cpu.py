@@ -21,7 +21,7 @@ from engine.engine import (
     embed_lookup,
     make_mesh,
 )
-from engine.weights import load_weights
+from engine.weights import init_random_params, load_weights
 from tests.test_weights_loader import _build_hf_tensors, _write_safetensors
 
 
@@ -243,3 +243,99 @@ def test_engine_tp8_matches_tp1_fp32_exact(tmp_path: Path) -> None:
     finally:
         delete_cache(c1)
         delete_cache(c8)
+
+
+def test_aot_single_signature_spy_has_mtp_false_and_host_guards() -> None:
+    """Enforce Phase 4 single-signature AOT contract, has_mtp=False paths, and host bounds validation."""
+    _require_8_devices()
+    mesh = make_mesh(devices=jax.devices()[:8], shape=(4, 2))
+    cfg = _mini_tp8_cfg(weight_dtype="bf16", kv_dtype="int8")
+    params, specs = init_random_params(cfg, seed=41, mesh=mesh, has_mtp=True)
+
+    # Strict single-signature spy mimicking Phase 4 aot.py (fails on duplicate AOT names OR second signature!)
+    registered: dict[str, tuple[tuple[int, ...], list[Any]]] = {}
+
+    def aot_spy(fn, name: str, donate_argnums: tuple[int, ...] = ()):
+        assert name not in registered, f"Duplicate AOT program name registered: {name!r}"
+        compiled = jax.jit(fn, donate_argnums=donate_argnums)
+        sigs: list[Any] = []
+        registered[name] = (donate_argnums, sigs)
+
+        def _wrapped(*args):
+            sig = tuple(
+                (a.shape, str(a.dtype), str(a.sharding)) if isinstance(a, jax.Array) else type(a).__name__
+                for a in jax.tree_util.tree_leaves(args)
+            )
+            if not sigs:
+                sigs.append(sig)
+            else:
+                assert sig == sigs[0], f"AOT program {name!r} called with a SECOND signature:\n  1st={sigs[0][:4]}\n  2nd={sig[:4]}"
+            return compiled(*args)
+
+        return _wrapped
+
+    eng = Qwen38Engine(cfg, params, specs, mesh, jit_wrapper=aot_spy, n_cand_target=128, n_cand_draft=32, topk_chunk_size=128)
+
+    # 1. warmup across TWO prefill buckets (16, 32) + B=(1, 2) + empty batch_sizes=()
+    eng.warmup(batch_sizes=(1, 2), prefill_buckets=(16, 32), with_mtp=True, with_snapstore=True)
+    eng.warmup(batch_sizes=(), prefill_buckets=(16,), with_mtp=False, with_snapstore=False)
+
+    # 2. Repeated alloc_cache() reuses the SAME 3 alloc programs (alloc_kv, alloc_gdn, alloc_h_carry)
+    c1, c2 = eng.alloc_cache(), eng.alloc_cache()
+    try:
+        assert {"alloc_kv", "alloc_gdn", "alloc_h_carry"}.issubset(registered.keys())
+        assert "prefill_block_auto_t16" in registered and "prefill_block_auto_t32" in registered
+        assert "spec_accept_replay_b1" in registered and "spec_accept_replay_b2" in registered
+
+        # 3. Calling with BOTH scalar sampler AND vector [B] sampler + DIFFERENT stop_ids uses exact 1st signatures!
+        z0 = eng.prefill_piece(c1, np.arange(16, dtype=np.int32), pos=0, valid_len=6)
+        s_scalar = DeviceSampler(0.7, 0.9, 10, seed=5)
+        t0 = eng.sample_first_token(z0, s_scalar)
+        _ = eng.decode_rows([c1], [t0], [6], s_scalar)
+        dr, ca, q_p = eng.mtp_start_rows([c1], [t0], [7], s_scalar)
+        _, b1, dr, ca, q_p = eng.mtp_step_rows([c1], [t0], dr, ca, q_p, [7], s_scalar, stop_ids=(1,))
+        s_vec = DeviceSampler([0.0], [1.0], [0], seed=6)
+        _, _, _, _, _ = eng.mtp_step_rows([c1], b1, dr, ca, q_p, [8], s_vec, stop_ids=(2,))
+
+        # 4. Host guards (duplicate cache, empty batch, OOB chunk_idx, OOB pos, bad draft shape pre-Phase 1)
+        with pytest.raises(ValueError, match="non-empty"):
+            eng.decode_rows([], [], [], s_scalar)
+        with pytest.raises(ValueError, match="duplicate"):
+            eng.decode_rows([c1, c1], [1, 2], [2, 2], s_scalar)
+        with pytest.raises(ValueError, match="chunk_idx"):
+            eng.snapshot_chunk(c1, 99)
+        with pytest.raises(ValueError, match="chunk_idx"):
+            eng.snapshot_chunk(c1, -1)
+        with pytest.raises(ValueError, match="out of valid range"):
+            eng.decode_rows([c1], [1], [0], s_scalar)  # pos=0 illegal when has_mtp=True
+        with pytest.raises(ValueError, match="drafts shape"):
+            eng.mtp_step_rows([c1], [1], jnp.zeros((1, 2), jnp.int32), ca, q_p, [8], s_scalar)
+        # Verify c1 KV buffers were NOT donated/deleted by failed pre-Phase-1 validation!
+        for leaf in jax.tree_util.tree_leaves(c1["kv"]):
+            assert not leaf.is_deleted()
+    finally:
+        delete_cache(c1)
+        delete_cache(c2)
+
+    # 5. has_mtp=False complete execution path
+    cfg_no_mtp = Cfg(**{**cfg.__dict__, "num_nextn_predict_layers": 0})
+    p_nm, s_nm = init_random_params(cfg_no_mtp, seed=42, mesh=mesh, has_mtp=False)
+    eng_nm = Qwen38Engine(cfg_no_mtp, p_nm, s_nm, mesh, n_cand_target=128, topk_chunk_size=128)
+    assert not eng_nm.has_mtp
+    c_nm = eng_nm.alloc_cache()
+    try:
+        assert c_nm["mtp_kv"] is None and c_nm["h_carry"] is None
+        z_nm = eng_nm.prefill_piece(c_nm, np.arange(16, dtype=np.int32), pos=0, valid_len=4)
+        samp_nm = DeviceSampler(0.0, 1.0, 0, seed=0)
+        t_nm = eng_nm.sample_first_token(z_nm, samp_nm)
+        # pos=0 is valid when has_mtp=False
+        t_dec = eng_nm.decode_rows([c_nm], [t_nm], [0], samp_nm)
+        assert t_dec.shape == (1,)
+        sl = eng_nm.snapshot_chunk(c_nm, 0)
+        assert len(sl) == cfg_no_mtp.num_superblocks
+        eng_nm.restore_chunk(c_nm, sl, 0)
+        delete_cache(sl)
+        with pytest.raises(RuntimeError, match="MTP is disabled"):
+            eng_nm.mtp_start(c_nm, t_nm, 4, samp_nm)
+    finally:
+        delete_cache(c_nm)

@@ -967,7 +967,7 @@ def gdn_layer_forward_rows(
         raise ValueError(f"gdn_layer_forward_rows supports 1 <= T <= 8, got T={t_len}")
 
     conv_list = [st["conv"] for st in gdn_states]
-    rec_batch = jnp.stack([st["rec"] for st in gdn_states], axis=0)
+    rec_batch = gdn_states[0]["rec"][None] if bsz == 1 else jnp.stack([st["rec"] for st in gdn_states], axis=0)
     q, k, v, z, _, exp_g, beta, new_convs, conv_hists = gdn_prepare_rows(x_norm, p, conv_list, valid_lens, loc)
 
     if loc.gdn_backend == "pallas":

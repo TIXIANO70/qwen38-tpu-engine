@@ -49,12 +49,34 @@ from engine.weights import param_specs
 
 _R = P()
 _TP_AXIS = ("kv", "rep")
+MAX_STOP_IDS = 16
 
 JitWrapper = Callable[[Callable[..., Any], str, tuple[int, ...]], Callable[..., Any]]
 
 
 def _default_jit(fn: Callable[..., Any], _name: str, donate_argnums: tuple[int, ...] = ()) -> Callable[..., Any]:
     return jax.jit(fn, donate_argnums=donate_argnums)
+
+
+def pack_stop_ids(stop_ids: Sequence[int] | np.ndarray | jax.Array) -> np.ndarray:
+    """Pack up to MAX_STOP_IDS stop token IDs into a fixed int32[MAX_STOP_IDS] array padded with -1."""
+    arr = np.asarray(stop_ids, dtype=np.int32).reshape(-1)
+    if arr.size > MAX_STOP_IDS:
+        raise ValueError(f"At most {MAX_STOP_IDS} stop_ids supported for AOT single-program execution, got {arr.size}")
+    out = np.full((MAX_STOP_IDS,), -1, dtype=np.int32)
+    if arr.size > 0:
+        out[: arr.size] = arr
+    return out
+
+
+def _validate_batch_caches(caches_list: list[dict[str, Any]]) -> int:
+    """Validate non-empty batch with unique cache handles (required for donate_argnums safety)."""
+    bsz = len(caches_list)
+    if bsz <= 0:
+        raise ValueError("caches_list must be non-empty")
+    if len({id(c) for c in caches_list}) != bsz:
+        raise ValueError("caches_list contains duplicate cache handles (unsafe for donate_argnums)")
+    return bsz
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +118,17 @@ def gdn_layer_spec() -> dict[str, P]:
     return {"conv": P(None, _TP_AXIS), "rec": P(_TP_AXIS, None, None)}
 
 
+def kin_layer_spec() -> dict[str, P]:
+    """PartitionSpec for one Gated DeltaNet layer's speculative verify history (kin)."""
+    return {
+        "k": P(None, _TP_AXIS, None),
+        "v": P(None, _TP_AXIS, None),
+        "exp_g": P(None, _TP_AXIS),
+        "beta": P(None, _TP_AXIS),
+        "conv_hist": P(None, _TP_AXIS),
+    }
+
+
 def cache_specs(cfg: Cfg, *, has_mtp: bool | None = None) -> dict[str, Any]:
     """Return canonical PartitionSpecs for a single sequence's complete cache PyTree."""
     if has_mtp is None:
@@ -110,41 +143,91 @@ def cache_specs(cfg: Cfg, *, has_mtp: bool | None = None) -> dict[str, Any]:
     }
 
 
-def _alloc_kv_on_device(cfg: Cfg, mesh: Mesh, dtype: jnp.dtype) -> dict[str, jax.Array]:
-    sp = kv_layer_spec(cfg)
-    out_sh = jax.tree_util.tree_map(lambda p: NamedSharding(mesh, p), sp)
+def _make_alloc_programs(
+    cfg: Cfg,
+    loc: LocalCfg,
+    mesh: Mesh,
+    dtype: jnp.dtype,
+    jit_fn: JitWrapper,
+) -> tuple[Callable[[], dict[str, jax.Array]], Callable[[], dict[str, jax.Array]], Callable[[], jax.Array]]:
+    """Build 3 reusable shard_map cache allocation programs (alloc_kv, alloc_gdn, alloc_h_carry)."""
+    kv_sp = kv_layer_spec(cfg)
+    gdn_sp = gdn_layer_spec()
 
-    if cfg.kv_dtype == "int8":
-        def _make():
+    def _kv_local() -> dict[str, jax.Array]:
+        if loc.kv_dtype == "int8":
             return {
-                "kv": jnp.zeros((cfg.num_key_value_heads, cfg.max_len, cfg.head_dim // 2), dtype=jnp.int32),
-                "ks": jnp.zeros((cfg.num_key_value_heads * cfg.max_len,), dtype=jnp.float32),
-                "vs": jnp.zeros((cfg.num_key_value_heads * cfg.max_len,), dtype=jnp.float32),
+                "kv": jnp.zeros((loc.h_kv_local, loc.max_len, loc.head_dim // 2), dtype=jnp.int32),
+                "ks": jnp.zeros((loc.h_kv_local * loc.max_len,), dtype=jnp.float32),
+                "vs": jnp.zeros((loc.h_kv_local * loc.max_len,), dtype=jnp.float32),
             }
-    else:
-        def _make():
-            return {
-                "k": jnp.zeros((cfg.num_key_value_heads, cfg.max_len, cfg.head_dim), dtype=dtype),
-                "v": jnp.zeros((cfg.num_key_value_heads, cfg.max_len, cfg.head_dim), dtype=dtype),
-            }
-
-    return jax.jit(_make, out_shardings=out_sh)()
-
-
-def _alloc_gdn_on_device(cfg: Cfg, mesh: Mesh, conv_dtype: jnp.dtype) -> dict[str, jax.Array]:
-    sp = gdn_layer_spec()
-    out_sh = jax.tree_util.tree_map(lambda p: NamedSharding(mesh, p), sp)
-
-    def _make():
         return {
-            "conv": jnp.zeros((cfg.linear_conv_kernel_dim - 1, cfg.gdn_qkv_dim), dtype=conv_dtype),
-            "rec": jnp.zeros(
-                (cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim),
-                dtype=jnp.float32,
-            ),
+            "k": jnp.zeros((loc.h_kv_local, loc.max_len, loc.head_dim), dtype=dtype),
+            "v": jnp.zeros((loc.h_kv_local, loc.max_len, loc.head_dim), dtype=dtype),
         }
 
-    return jax.jit(_make, out_shardings=out_sh)()
+    def _gdn_local() -> dict[str, jax.Array]:
+        return {
+            "conv": jnp.zeros((loc.conv_k - 1, loc.c_qkv_local), dtype=dtype),
+            "rec": jnp.zeros((loc.h_v_local, loc.hd_gdn, loc.hd_gdn), dtype=jnp.float32),
+        }
+
+    def _hc_local() -> jax.Array:
+        return jnp.zeros((1, loc.hidden_size), dtype=dtype)
+
+    alloc_kv = jit_fn(
+        lambda: jax.shard_map(_kv_local, mesh=mesh, in_specs=(), out_specs=kv_sp, check_vma=False)(),
+        "alloc_kv",
+        (),
+    )
+    alloc_gdn = jit_fn(
+        lambda: jax.shard_map(_gdn_local, mesh=mesh, in_specs=(), out_specs=gdn_sp, check_vma=False)(),
+        "alloc_gdn",
+        (),
+    )
+    alloc_hc = jit_fn(
+        lambda: jax.shard_map(_hc_local, mesh=mesh, in_specs=(), out_specs=_R, check_vma=False)(),
+        "alloc_h_carry",
+        (),
+    )
+    return alloc_kv, alloc_gdn, alloc_hc
+
+
+_ALLOC_PROG_CACHE: dict[tuple[Any, ...], tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]] = {}
+_MAX_ALLOC_CACHE_ENTRIES = 16
+
+
+def _get_standalone_alloc_progs(
+    cfg: Cfg,
+    mesh: Mesh,
+    dtype: jnp.dtype,
+) -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
+    n_kv = int(mesh.shape["kv"])
+    n_rep = int(mesh.shape["rep"])
+    loc = cfg.local(n_kv=n_kv, n_rep=n_rep)
+    key = (
+        tuple(mesh.devices.flat),
+        mesh.axis_names,
+        n_kv,
+        n_rep,
+        cfg.kv_dtype,
+        loc.h_kv_local,
+        loc.max_len,
+        loc.head_dim,
+        loc.conv_k,
+        loc.c_qkv_local,
+        loc.h_v_local,
+        loc.hd_gdn,
+        loc.hidden_size,
+        str(jnp.dtype(dtype)),
+    )
+    progs = _ALLOC_PROG_CACHE.get(key)
+    if progs is None:
+        if len(_ALLOC_PROG_CACHE) >= _MAX_ALLOC_CACHE_ENTRIES:
+            _ALLOC_PROG_CACHE.pop(next(iter(_ALLOC_PROG_CACHE)))
+        progs = _make_alloc_programs(cfg, loc, mesh, dtype, _default_jit)
+        _ALLOC_PROG_CACHE[key] = progs
+    return progs
 
 
 def alloc_empty_cache(
@@ -154,22 +237,19 @@ def alloc_empty_cache(
     has_mtp: bool | None = None,
     dtype: jnp.dtype = jnp.bfloat16,
 ) -> dict[str, Any]:
-    """Allocate an empty sharded cache set directly in device HBM (zero host staging peak)."""
+    """Allocate an empty sharded cache set directly in device HBM using 3 cached programs."""
     if has_mtp is None:
         has_mtp = cfg.num_nextn_predict_layers > 0
     cfg.validate_for_mesh(int(mesh.shape["kv"]), int(mesh.shape["rep"]))
 
-    kv_list = [_alloc_kv_on_device(cfg, mesh, dtype) for _ in range(cfg.num_superblocks)]
+    alloc_kv, alloc_gdn, alloc_hc = _get_standalone_alloc_progs(cfg, mesh, dtype)
+    kv_list = [alloc_kv() for _ in range(cfg.num_superblocks)]
     gdn_list = [
-        [_alloc_gdn_on_device(cfg, mesh, dtype) for _ in range(cfg.gdn_per_block)]
+        [alloc_gdn() for _ in range(cfg.gdn_per_block)]
         for _ in range(cfg.num_superblocks)
     ]
-    mtp_kv = _alloc_kv_on_device(cfg, mesh, dtype) if has_mtp else None
-    h_carry = (
-        jax.jit(lambda: jnp.zeros((1, cfg.hidden_size), dtype=dtype), out_shardings=NamedSharding(mesh, _R))()
-        if has_mtp
-        else None
-    )
+    mtp_kv = alloc_kv() if has_mtp else None
+    h_carry = alloc_hc() if has_mtp else None
     return {
         "kv": kv_list,
         "gdn": gdn_list,
@@ -178,8 +258,8 @@ def alloc_empty_cache(
     }
 
 
-def delete_cache(cache: dict[str, Any]) -> None:
-    """Explicitly release all live JAX device buffers held by a sequence cache."""
+def delete_cache(cache: Any) -> None:
+    """Explicitly release all live JAX device buffers held by a sequence cache or slice PyTree."""
     for leaf in jax.tree_util.tree_leaves(cache):
         if isinstance(leaf, jax.Array) and not leaf.is_deleted():
             leaf.delete()
@@ -194,13 +274,14 @@ def chunked_top_k(z: jax.Array, k: int, *, chunk_size: int = 2048) -> tuple[jax.
     """Exact top-k along axis -1 of fp32[N, V_local] via chunked lax.top_k + merge scan.
 
     Avoids sorting 31,040 vocab elements at once on TPU while remaining 100% exact
-    (guaranteed identical set and values to full lax.top_k).
+    (guaranteed identical values and strictly distinct in-range indices even on -inf/NaN rows).
     """
     n_rows, v_local = z.shape
     if k <= 0 or k > v_local:
         raise ValueError(f"chunked_top_k requires 1 <= k <= V_local ({v_local}), got k={k}")
 
     z32 = z.astype(jnp.float32)
+    z32 = jnp.where(jnp.isnan(z32), -jnp.inf, z32)
     chunk = max(int(chunk_size), 2 * k)
     if v_local <= chunk or k >= v_local:
         vals, idx = lax.top_k(z32, k)
@@ -212,8 +293,10 @@ def chunked_top_k(z: jax.Array, k: int, *, chunk_size: int = 2048) -> tuple[jax.
     z_chunks = z_pad.reshape(n_rows, n_chunks, chunk).swapaxes(0, 1)  # [n_chunks, N, chunk]
     chunk_bases = jnp.arange(n_chunks, dtype=jnp.int32) * jnp.int32(chunk)
 
-    init_v = jnp.full((n_rows, k), -jnp.inf, dtype=jnp.float32)
-    init_i = jnp.zeros((n_rows, k), dtype=jnp.int32)
+    # Peel chunk 0 (guaranteed in-range 0..chunk-1 < v_local with zero -inf padding) so carry
+    # always holds k strictly distinct valid indices even when < k finite logits exist.
+    init_v, init_i = lax.top_k(z_chunks[0], k)
+    init_i = init_i.astype(jnp.int32)
 
     def _merge(carry: tuple[jax.Array, jax.Array], item: tuple[jax.Array, jax.Array]):
         best_v, best_i = carry
@@ -226,8 +309,15 @@ def chunked_top_k(z: jax.Array, k: int, *, chunk_size: int = 2048) -> tuple[jax.
         new_i = jnp.take_along_axis(cand_i, sel, axis=1)
         return (new_v, new_i), None
 
-    (out_v, out_i), _ = lax.scan(_merge, (init_v, init_i), (z_chunks, chunk_bases))
+    (out_v, out_i), _ = lax.scan(_merge, (init_v, init_i), (z_chunks[1:], chunk_bases[1:]))
     return out_v, out_i
+
+
+def _f32_to_ordered_u32(x: jax.Array) -> jax.Array:
+    """Bijective order-preserving IEEE-754 float32 -> uint32 map (normalizes -0.0 == +0.0)."""
+    x_norm = jnp.where(x == 0.0, jnp.float32(0.0), x.astype(jnp.float32))
+    u = lax.bitcast_convert_type(x_norm, jnp.uint32)
+    return jnp.where((u & jnp.uint32(0x80000000)) != 0, ~u, u ^ jnp.uint32(0x80000000))
 
 
 def _candidates(
@@ -241,19 +331,33 @@ def _candidates(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Build filtered candidate log-weights on-chip inside shard_map.
 
-    Applies dynamic `top_k` (32-step bisection + exact `min(vals >= lo)` snapping + tie-break)
-    strictly BEFORE softmax and `top_p` (24-step bisection), finishing with
-    `keep = keep_k & ((p >= thr_p) | is_argmax)`.
+    - Uses exact global top-n_cand for compact draft pools (n_cand <= 128) so Chip-0-heavy
+      BPE tokens are never truncated below top_k.
+    - Sanitizes NaN logits -> -inf before candidate selection.
+    - Applies exact 32-bit IEEE-754 uint32 radix search via lax.fori_loop for dynamic top_k
+      strictly BEFORE softmax and 24-step lax.fori_loop top_p bisection.
     """
     n_rows, v_local = z_local.shape
     tp = tp_size_local()
-    kc = min(max(1, n_cand // tp), v_local)
+    z32_clean = jnp.where(jnp.isnan(z_local.astype(jnp.float32)), -jnp.inf, z_local.astype(jnp.float32))
 
-    vals_l, idx_l = chunked_top_k(z_local.astype(jnp.float32), kc, chunk_size=topk_chunk_size)
-    gidx_l = idx_l.astype(jnp.int32) + chip_rank() * jnp.int32(v_local)
+    if n_cand <= 128 and tp > 1:
+        kc = min(n_cand, v_local)
+        vals_l, idx_l = chunked_top_k(z32_clean, kc, chunk_size=topk_chunk_size)
+        gidx_l = idx_l.astype(jnp.int32) + chip_rank() * jnp.int32(v_local)
+        vals_all = all_gather_tp(vals_l, axis=1)
+        gidx_all = all_gather_tp(gidx_l, axis=1)
+        k_glob = min(n_cand, vals_all.shape[1])
+        vals, sel = lax.top_k(vals_all, k_glob)
+        gidx = jnp.take_along_axis(gidx_all, sel, axis=1)
+    else:
+        kc = min(max(1, n_cand // tp), v_local)
+        vals_l, idx_l = chunked_top_k(z32_clean, kc, chunk_size=topk_chunk_size)
+        gidx_l = idx_l.astype(jnp.int32) + chip_rank() * jnp.int32(v_local)
+        vals = all_gather_tp(vals_l, axis=1)  # fp32[N, C]
+        gidx = all_gather_tp(gidx_l, axis=1)  # int32[N, C]
 
-    vals = all_gather_tp(vals_l, axis=1)  # fp32[N, C]
-    gidx = all_gather_tp(gidx_l, axis=1)  # int32[N, C]
+    vals = jnp.where(jnp.isnan(vals), -jnp.inf, vals)
     c_size = vals.shape[1]
 
     gi = jnp.argmax(vals, axis=1).astype(jnp.int32)  # [N]
@@ -261,33 +365,26 @@ def _candidates(
     is_argmax = jnp.arange(c_size, dtype=jnp.int32)[None, :] == gi[:, None]  # bool[N, C]
 
     temp_2d = jnp.reshape(jnp.asarray(temperature, jnp.float32), (-1, 1))
-    top_p_2d = jnp.reshape(jnp.asarray(top_p, jnp.float32), (-1, 1))
+    top_p_2d = jnp.clip(jnp.reshape(jnp.asarray(top_p, jnp.float32), (-1, 1)), 0.0, 1.0)
     top_k_2d = jnp.reshape(jnp.asarray(top_k, jnp.int32), (-1, 1))
+    for cname, arr_2d in (("temperature", temp_2d), ("top_p", top_p_2d), ("top_k", top_k_2d)):
+        if arr_2d.shape[0] not in (1, n_rows):
+            raise ValueError(f"{cname} batch size {arr_2d.shape[0]} incompatible with logits rows {n_rows}")
 
-    # --- 1. Dynamic top_k BEFORE softmax / top_p ---
+    # --- 1. Exact dynamic top_k BEFORE softmax / top_p (32-bit IEEE-754 uint32 radix search) ---
     k_eff = jnp.where(top_k_2d <= jnp.int32(0), jnp.int32(c_size), jnp.minimum(top_k_2d, jnp.int32(c_size)))
-    finite_mask = jnp.isfinite(vals)
-    hi_raw = jnp.max(jnp.where(finite_mask, vals, -jnp.inf), axis=1, keepdims=True)
-    hi0 = jnp.where(jnp.isfinite(hi_raw), hi_raw, 0.0)
-    lo_raw = jnp.min(jnp.where(finite_mask, vals, jnp.inf), axis=1, keepdims=True)
-    lo0 = jnp.where(jnp.isfinite(lo_raw), lo_raw, hi0 - 1.0)
+    ord_u = _f32_to_ordered_u32(vals)
 
-    lo = lo0
-    hi = hi0
-    for _ in range(32):
-        mid = 0.5 * lo + 0.5 * hi
-        cnt = jnp.sum(vals >= mid, axis=1, keepdims=True)
-        lo = jnp.where(cnt >= k_eff, mid, lo)
-        hi = jnp.where(cnt >= k_eff, hi, mid)
+    def _radix_step(i: jax.Array, thr: jax.Array) -> jax.Array:
+        bit = jnp.uint32(1) << jnp.uint32(31 - i)
+        cand_thr = thr | bit
+        cnt = jnp.sum(ord_u >= cand_thr, axis=1, keepdims=True)
+        return jnp.where(cnt >= k_eff, cand_thr, thr)
 
-    # Provably exact snapping (even for 1-ULP adjacent floats and bf16 ties):
-    # since count(vals >= lo) >= k_eff and hi - lo < 1 ULP, min(vals >= lo) is the exact k_eff-th value.
-    thr_k_raw = jnp.min(jnp.where(vals >= lo, vals, jnp.inf), axis=1, keepdims=True)
-    thr_k = jnp.where(jnp.isfinite(thr_k_raw), thr_k_raw, hi0)
-
-    strict_above = vals > thr_k
+    thr_u = lax.fori_loop(0, 32, _radix_step, jnp.zeros((n_rows, 1), dtype=jnp.uint32))
+    strict_above = ord_u > thr_u
     n_strict = jnp.sum(strict_above, axis=1, keepdims=True)
-    ties = vals == thr_k
+    ties = ord_u == thr_u
     tie_rank = jnp.cumsum(ties.astype(jnp.int32), axis=1)
     rem = jnp.maximum(k_eff - n_strict, jnp.int32(0))
     keep_k = strict_above | (ties & (tie_rank <= rem))
@@ -298,17 +395,23 @@ def _candidates(
     t_safe = jnp.where(temp_2d > 0.0, temp_2d, 1.0)
     scaled = jnp.where(keep_k, vals / t_safe, -jnp.inf)
     max_s = jnp.max(scaled, axis=1, keepdims=True)
+    max_s = jnp.where(jnp.isfinite(max_s), max_s, 0.0)
     lp0 = scaled - max_s
     p0 = jnp.where(keep_k, jnp.exp(lp0), 0.0)
     p = p0 / jnp.maximum(jnp.sum(p0, axis=1, keepdims=True), 1e-12)
 
-    lo_p = jnp.zeros((n_rows, 1), dtype=jnp.float32)
-    hi_p = jnp.max(p, axis=1, keepdims=True)
-    for _ in range(24):
-        mid_p = 0.5 * lo_p + 0.5 * hi_p
+    def _topp_step(_i: jax.Array, state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        lo_s, hi_s = state
+        mid_p = 0.5 * lo_s + 0.5 * hi_s
         ok = jnp.sum(jnp.where(p >= mid_p, p, 0.0), axis=1, keepdims=True) >= top_p_2d
-        lo_p = jnp.where(ok, mid_p, lo_p)
-        hi_p = jnp.where(ok, hi_p, mid_p)
+        return jnp.where(ok, mid_p, lo_s), jnp.where(ok, hi_s, mid_p)
+
+    lo_p, _ = lax.fori_loop(
+        0,
+        24,
+        _topp_step,
+        (jnp.zeros((n_rows, 1), dtype=jnp.float32), jnp.max(p, axis=1, keepdims=True)),
+    )
     thr_p = jnp.where(top_p_2d >= 1.0, 0.0, lo_p)
 
     keep = keep_k & ((p >= thr_p) | is_argmax)
@@ -362,13 +465,12 @@ def spec_accept(
     k_u: jax.Array,
     k_r: jax.Array,
     *,
-    stop_ids: tuple[int, ...] = (),
+    stop_ids: jax.Array | tuple[int, ...] = (),
 ) -> tuple[jax.Array, jax.Array]:
     """Lossless Leviathan et al. (2023) rejection sampling crossing ONLY at rejection index a[b].
 
-    Peak cross tensor is `[B, C, K_d]` (~512 KB x B for C=2048, K_d=64) instead of `[B, 3, C, K_d]`.
-    Returns:
-        (a int32[B] in [0, T-1] accepted draft count, bonus int32[B] token emitted after accepted drafts).
+    `stop_ids` accepts either a runtime `int32[S]` tensor padded with `-1` (preferred for AOT
+    single-program compilation) or a Python tuple of stop token IDs.
     """
     bsz, t_ver, _ = p.shape
     k_d = cand.shape[-1]
@@ -380,9 +482,15 @@ def spec_accept(
     u = jax.random.uniform(k_u, (bsz, t_ver - 1), dtype=jnp.float32)
     acc = u * q_d < p_d
 
-    ok = acc
-    for sid in stop_ids:
-        ok = ok & (d != jnp.int32(sid))
+    if isinstance(stop_ids, jax.Array):
+        is_stop = jnp.any(d[..., None] == stop_ids.astype(jnp.int32)[None, None, :], axis=-1)
+        ok = acc & (~is_stop)
+    elif len(stop_ids) > 0:
+        s_arr = jnp.asarray(stop_ids, dtype=jnp.int32)
+        is_stop = jnp.any(d[..., None] == s_arr[None, None, :], axis=-1)
+        ok = acc & (~is_stop)
+    else:
+        ok = acc
     a = jnp.sum(jnp.cumprod(ok.astype(jnp.int32), axis=1), axis=1).astype(jnp.int32)  # [B] in {0..T-1}
 
     # Gather target (gidx_a, p_a) and draft (cand_a, q_a) strictly at rejection position a[b]
@@ -420,7 +528,7 @@ class DeviceSampler:
         self.seed = int(np.random.SeedSequence(seed).generate_state(1)[0]) if seed is None else int(seed)
         self._mesh: Mesh | None = None
         self._key: jax.Array | None = None
-        self._placed: tuple[jax.Array, jax.Array, jax.Array] | None = None
+        self._placed_by_bsz: dict[int | None, tuple[jax.Array, jax.Array, jax.Array]] = {}
         self.set(temperature, top_p, top_k)
 
     def set(
@@ -429,26 +537,77 @@ class DeviceSampler:
         top_p: float | Sequence[float] | np.ndarray,
         top_k: int | Sequence[int] | np.ndarray = 0,
     ) -> None:
-        """Update sampling controls (scalar or [B] vector); placed on device lazily on next bind()."""
-        self.temperature = np.asarray(temperature, dtype=np.float32)
-        self.top_p = np.asarray(top_p, dtype=np.float32)
-        self.top_k = np.asarray(top_k, dtype=np.int32)
-        self._placed = None
+        """Validate and update sampling controls (scalar or 1D [B]); placed lazily on bind_rows()."""
+        temp = np.asarray(temperature, dtype=np.float32)
+        tp = np.asarray(top_p, dtype=np.float32)
+        tk = np.asarray(top_k, dtype=np.int32)
+        for name, arr in (("temperature", temp), ("top_p", tp), ("top_k", tk)):
+            if arr.ndim > 1:
+                raise ValueError(f"DeviceSampler.{name} must be scalar or 1D, got shape {arr.shape}")
+        if not np.all(np.isfinite(temp)):
+            raise ValueError("DeviceSampler.temperature must be finite")
+        if not np.all(np.isfinite(tp)) or np.any(tp < 0.0):
+            raise ValueError("DeviceSampler.top_p must be finite and >= 0")
 
-    def bind(self, mesh: Mesh) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Return replicated (temperature, top_p, top_k, key) arrays on `mesh`."""
+        vec_lens = {arr.shape[0] for arr in (temp, tp, tk) if arr.ndim == 1}
+        if 0 in vec_lens:
+            raise ValueError("DeviceSampler 1D controls must be non-empty")
+        non_unit = {n for n in vec_lens if n != 1}
+        if len(non_unit) > 1:
+            raise ValueError(f"Incompatible 1D control lengths in DeviceSampler: {sorted(vec_lens)}")
+
+        self.temperature = temp
+        self.top_p = tp
+        self.top_k = tk
+        self._placed_by_bsz = {}
+
+    @staticmethod
+    def _broadcast_1d(arr: np.ndarray, bsz: int, name: str) -> np.ndarray:
+        if arr.ndim == 0:
+            return np.full((bsz,), arr.item(), dtype=arr.dtype)
+        if arr.shape[0] == 1:
+            return np.full((bsz,), arr[0].item(), dtype=arr.dtype)
+        if arr.shape[0] == bsz:
+            return arr
+        raise ValueError(f"DeviceSampler.{name} has length {arr.shape[0]}, expected 1 or {bsz}")
+
+    def _ensure_key(self, mesh: Mesh) -> jax.Array:
         sh = NamedSharding(mesh, _R)
         if self._mesh is not mesh or self._key is None:
             self._mesh = mesh
             self._key = jax.device_put(jax.random.PRNGKey(self.seed), sh)
-            self._placed = None
-        if self._placed is None:
-            self._placed = (
+            self._placed_by_bsz = {}
+        return self._key
+
+    def bind_rows(self, mesh: Mesh, bsz: int) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Return canonical 1D `(bsz,)` replicated (temperature, top_p, top_k) + PRNG key on `mesh`."""
+        if bsz <= 0:
+            raise ValueError(f"bsz must be >= 1, got {bsz}")
+        key = self._ensure_key(mesh)
+        placed = self._placed_by_bsz.get(bsz)
+        if placed is None:
+            sh = NamedSharding(mesh, _R)
+            placed = (
+                jax.device_put(self._broadcast_1d(self.temperature, bsz, "temperature"), sh),
+                jax.device_put(self._broadcast_1d(self.top_p, bsz, "top_p"), sh),
+                jax.device_put(self._broadcast_1d(self.top_k, bsz, "top_k"), sh),
+            )
+            self._placed_by_bsz[bsz] = placed
+        return placed[0], placed[1], placed[2], key
+
+    def bind(self, mesh: Mesh) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Return replicated (temperature, top_p, top_k, key) preserving stored rank."""
+        key = self._ensure_key(mesh)
+        placed = self._placed_by_bsz.get(None)
+        if placed is None:
+            sh = NamedSharding(mesh, _R)
+            placed = (
                 jax.device_put(self.temperature, sh),
                 jax.device_put(self.top_p, sh),
                 jax.device_put(self.top_k, sh),
             )
-        return self._placed[0], self._placed[1], self._placed[2], self._key
+            self._placed_by_bsz[None] = placed
+        return placed[0], placed[1], placed[2], key
 
     def advance(self, next_key: jax.Array) -> None:
         """Update on-chip PRNG key returned by a compiled sampling program."""
@@ -493,9 +652,31 @@ class Qwen38Engine:
         self._jit: JitWrapper = _default_jit if jit_wrapper is None else jit_wrapper
         self._programs: dict[tuple[Any, ...], Callable[..., Any]] = {}
 
+    def _get_alloc_progs(
+        self,
+    ) -> tuple[Callable[[], dict[str, jax.Array]], Callable[[], dict[str, jax.Array]], Callable[[], jax.Array]]:
+        progs = self._programs.get(("alloc_progs",))
+        if progs is None:
+            progs = _make_alloc_programs(self.cfg, self.loc, self.mesh, self.act_dtype, self._jit)
+            self._programs[("alloc_progs",)] = progs
+        return progs
+
     def alloc_cache(self) -> dict[str, Any]:
-        """Allocate a fresh sharded cache set on `self.mesh`."""
-        return alloc_empty_cache(self.cfg, self.mesh, has_mtp=self.has_mtp, dtype=self.act_dtype)
+        """Allocate a fresh sharded cache set on `self.mesh` using 3 cached AOT programs."""
+        alloc_kv, alloc_gdn, alloc_hc = self._get_alloc_progs()
+        kv_list = [alloc_kv() for _ in range(self.cfg.num_superblocks)]
+        gdn_list = [
+            [alloc_gdn() for _ in range(self.cfg.gdn_per_block)]
+            for _ in range(self.cfg.num_superblocks)
+        ]
+        mtp_kv = alloc_kv() if self.has_mtp else None
+        h_carry = alloc_hc() if self.has_mtp else None
+        return {
+            "kv": kv_list,
+            "gdn": gdn_list,
+            "mtp_kv": mtp_kv,
+            "h_carry": h_carry,
+        }
 
     def _get_prog(self, key: tuple[Any, ...], builder: Callable[[], Callable[..., Any]]) -> Callable[..., Any]:
         prog = self._programs.get(key)
@@ -517,7 +698,20 @@ class Qwen38Engine:
 
         return self._jit(_fn, name, ())
 
-    def _build_prefill_block(self, mode: str) -> Callable[..., Any]:
+    def _build_verify_embed_rows(self, bsz: int) -> Callable[..., Any]:
+        """Fuse [anchor, drafts] concat + vocab-sharded embed_lookup inside 1 AOT program."""
+        emb_sp = self.specs["embed"]
+
+        def _fn(anchor_toks: jax.Array, drafts: jax.Array, embed_w: jax.Array) -> jax.Array:
+            def _local(anc_l: jax.Array, dr_l: jax.Array, emb_l: jax.Array) -> jax.Array:
+                toks_4 = jnp.concatenate([anc_l.astype(jnp.int32)[:, None], dr_l.astype(jnp.int32)], axis=1)
+                return embed_lookup(toks_4, emb_l)
+
+            return self._smap(_local, (_R, _R, emb_sp), _R)(anchor_toks, drafts, embed_w)
+
+        return self._jit(_fn, f"verify_embed_rows_b{bsz}", ())
+
+    def _build_prefill_block(self, mode: str, t_len: int) -> Callable[..., Any]:
         blk_sp = self.specs["blocks"][0]
         kv_sp = kv_layer_spec(self.cfg)
         gdn_sp = [gdn_layer_spec() for _ in range(self.cfg.gdn_per_block)]
@@ -546,9 +740,9 @@ class Qwen38Engine:
                 x, block_p, kv_c, gdn_s, pos, valid_len
             )
 
-        return self._jit(_fn, f"prefill_block_{mode}", (2, 3))
+        return self._jit(_fn, f"prefill_block_{mode}_t{t_len}", (2, 3))
 
-    def _build_prefill_head(self, with_mtp: bool) -> Callable[..., Any]:
+    def _build_prefill_head(self, with_mtp: bool, t_len: int) -> Callable[..., Any]:
         norm_sp = self.specs["norm"]
         lm_sp = self.specs["lm_head"]
         loc = self.loc
@@ -563,7 +757,7 @@ class Qwen38Engine:
 
                 return self._smap(_local, (_R, norm_sp, lm_sp, _R), P(None, _TP_AXIS))(x, norm_w, lm_w, valid_len)
 
-            return self._jit(_fn, "prefill_head", ())
+            return self._jit(_fn, f"prefill_head_t{t_len}", ())
 
         emb_sp = self.specs["embed"]
         mtp_sp = self.specs["mtp"]
@@ -584,7 +778,7 @@ class Qwen38Engine:
                 (P(None, _TP_AXIS), kv_sp, _R),
             )(tokens, x, h_carry, mtp_kv, embed_w, norm_w, lm_w, mtp_p, pos, valid_len)
 
-        return self._jit(_fn_mtp, "prefill_head_mtp", (3,))
+        return self._jit(_fn_mtp, f"prefill_head_mtp_t{t_len}", (3,))
 
     def _build_sample_logits(self) -> Callable[..., Any]:
         n_cand = self.n_cand_target
@@ -659,22 +853,22 @@ class Qwen38Engine:
         kv_sp = [kv_layer_spec(self.cfg) for _ in range(bsz)]
         hc_sp = [_R for _ in range(bsz)]
 
-        def _fn_mtp(tokens, x, mtp_kvs, h_carries, embed_w, norm_w, lm_w, mtp_p, positions, temperature, top_p, top_k, key):
-            def _local(tok_l, x_l, mkvs_l, hcs_l, emb_l, nw_l, lmw_l, mp_l, pos_l, t_l, p_l, k_l, key_l):
+        def _fn_mtp(tokens_2d, x, mtp_kvs, h_carries, embed_w, norm_w, lm_w, mtp_p, positions, temperature, top_p, top_k, key):
+            def _local(tok2d_l, x_l, mkvs_l, hcs_l, emb_l, nw_l, lmw_l, mp_l, pos_l, t_l, p_l, k_l, key_l):
                 h_norm = rmsnorm_zero(x_l, nw_l, loc.rms_norm_eps)
                 h_for_mtp = h_norm if loc.mtp_h_post_norm else x_l
                 logits_l = dot_t(h_norm[:, 0, :], lmw_l)
                 k_draw, next_key = jax.random.split(key_l)
                 next_toks = device_sample(logits_l, t_l, p_l, k_l, k_draw, n_cand=n_cand, topk_chunk_size=chunk_sz)
                 # Sync MTP KV cache at slot pos[b] - 1 (no lm_head) and advance h_carry[b] = h_backbone[b]
-                new_mkvs, new_hcs = mtp_sync_step_rows(tok_l, hcs_l, h_for_mtp, emb_l, mp_l, mkvs_l, pos_l, loc)
+                new_mkvs, new_hcs = mtp_sync_step_rows(tok2d_l[:, 0], hcs_l, h_for_mtp, emb_l, mp_l, mkvs_l, pos_l, loc)
                 return next_toks, new_mkvs, new_hcs, next_key
 
             return self._smap(
                 _local,
                 (_R, _R, kv_sp, hc_sp, emb_sp, norm_sp, lm_sp, mtp_sp, _R, _R, _R, _R, _R),
                 (_R, kv_sp, hc_sp, _R),
-            )(tokens, x, mtp_kvs, h_carries, embed_w, norm_w, lm_w, mtp_p, positions, temperature, top_p, top_k, key)
+            )(tokens_2d, x, mtp_kvs, h_carries, embed_w, norm_w, lm_w, mtp_p, positions, temperature, top_p, top_k, key)
 
         return self._jit(_fn_mtp, f"decode_head_sync_rows_b{bsz}", (2,))
 
@@ -723,13 +917,7 @@ class Qwen38Engine:
         blk_sp = self.specs["blocks"][0]
         kv_sp = [kv_layer_spec(self.cfg) for _ in range(bsz)]
         gdn_sp = [[gdn_layer_spec() for _ in range(bsz)] for _ in range(self.cfg.gdn_per_block)]
-        kin_one = {
-            "k": P(None, _TP_AXIS, None),
-            "v": P(None, _TP_AXIS, None),
-            "exp_g": P(None, _TP_AXIS),
-            "beta": P(None, _TP_AXIS),
-            "conv_hist": P(None, _TP_AXIS),
-        }
+        kin_one = kin_layer_spec()
         kins_sp = [[kin_one for _ in range(bsz)] for _ in range(self.cfg.gdn_per_block)]
         loc = self.loc
         interpret = self.interpret
@@ -775,17 +963,11 @@ class Qwen38Engine:
 
         return self._jit(_fn, f"verify_head_rows_b{bsz}", ())
 
-    def _build_spec_accept_and_replay(self, bsz: int, stop_ids: tuple[int, ...]) -> Callable[..., Any]:
+    def _build_spec_accept_and_replay(self, bsz: int) -> Callable[..., Any]:
         """Phase 2 of MTP: 1 AOT dispatch donating all 48 GDN states across B sequences."""
         n_gdn = self.cfg.num_gdn_layers
         gdn_all_sp = [[gdn_layer_spec() for _ in range(bsz)] for _ in range(n_gdn)]
-        kin_one = {
-            "k": P(None, _TP_AXIS, None),
-            "v": P(None, _TP_AXIS, None),
-            "exp_g": P(None, _TP_AXIS),
-            "beta": P(None, _TP_AXIS),
-            "conv_hist": P(None, _TP_AXIS),
-        }
+        kin_one = kin_layer_spec()
         kins_all_sp = [[kin_one for _ in range(bsz)] for _ in range(n_gdn)]
         loc = self.loc
         n_cand_t = self.n_cand_target
@@ -794,8 +976,8 @@ class Qwen38Engine:
         def _probs(z_l, t_l, p_l, k_l, n_cand):
             return device_probs(z_l, t_l, p_l, k_l, n_cand=n_cand, topk_chunk_size=chunk_sz)
 
-        def _fn(logits_target, drafts, cand, q, gdn_states_all, kins_all, temperature, top_p, top_k, key):
-            def _local(z_l, dr_l, ca_l, q_l, gs_l, kn_l, t_l, p_l, k_l, key_l):
+        def _fn(logits_target, drafts, cand, q, gdn_states_all, kins_all, temperature, top_p, top_k, stop_ids_arr, key):
+            def _local(z_l, dr_l, ca_l, q_l, gs_l, kn_l, t_l, p_l, k_l, sid_l, key_l):
                 return spec_accept_and_replay_local(
                     z_l,
                     dr_l,
@@ -806,22 +988,22 @@ class Qwen38Engine:
                     t_l,
                     p_l,
                     k_l,
+                    sid_l,
                     key_l,
                     loc,
                     probs_fn=_probs,
                     accept_fn=spec_accept,
                     n_cand_target=n_cand_t,
-                    stop_ids=stop_ids,
                 )
 
             return self._smap(
                 _local,
-                (P(None, None, _TP_AXIS), _R, _R, _R, gdn_all_sp, kins_all_sp, _R, _R, _R, _R),
+                (P(None, None, _TP_AXIS), _R, _R, _R, gdn_all_sp, kins_all_sp, _R, _R, _R, _R, _R),
                 (_R, _R, gdn_all_sp, _R, _R, _R, _R),
-            )(logits_target, drafts, cand, q, gdn_states_all, kins_all, temperature, top_p, top_k, key)
+            )(logits_target, drafts, cand, q, gdn_states_all, kins_all, temperature, top_p, top_k, stop_ids_arr, key)
 
-        # Donate gdn_states_all (arg 4) across all 48 GDN layers in 1 dispatch!
-        return self._jit(_fn, f"spec_accept_replay_b{bsz}_s{len(stop_ids)}", (4,))
+        # Donate gdn_states_all (arg 4) across all 48 GDN layers in 1 AOT dispatch!
+        return self._jit(_fn, f"spec_accept_replay_b{bsz}", (4,))
 
     def _build_mtp_propose_rows(self, bsz: int) -> Callable[..., Any]:
         """Phase 3 of MTP: 1 AOT dispatch donating mtp_kvs, fusing Phase E + d=0..2 + h_carry update."""
@@ -833,6 +1015,7 @@ class Qwen38Engine:
         loc = self.loc
         n_cand_d = self.n_cand_draft
         chunk_sz = self.topk_chunk_size
+        carry_dtype = self.act_dtype
 
         def _probs(z_l, t_l, p_l, k_l, n_cand):
             return device_probs(z_l, t_l, p_l, k_l, n_cand=n_cand, topk_chunk_size=chunk_sz)
@@ -843,7 +1026,6 @@ class Qwen38Engine:
             a,
             h_backbone,
             mtp_kvs,
-            h_carries,
             embed_w,
             lm_w,
             mtp_p,
@@ -856,14 +1038,13 @@ class Qwen38Engine:
             k_d2,
         ):
             def _local(
-                dp_l, bn_l, a_l, hb_l, mkvs_l, hcs_l, emb_l, lmw_l, mp_l, pos_l, t_l, p_l, k_l, kd0, kd1, kd2
+                dp_l, bn_l, a_l, hb_l, mkvs_l, emb_l, lmw_l, mp_l, pos_l, t_l, p_l, k_l, kd0, kd1, kd2
             ):
                 return mtp_propose_rows_local(
                     dp_l,
                     bn_l,
                     a_l,
                     hb_l,
-                    hcs_l,
                     emb_l,
                     lmw_l,
                     mp_l,
@@ -878,11 +1059,12 @@ class Qwen38Engine:
                     loc,
                     probs_fn=_probs,
                     n_cand_draft=n_cand_d,
+                    carry_dtype=carry_dtype,
                 )
 
             return self._smap(
                 _local,
-                (_R, _R, _R, _R, kv_sp, hc_sp, emb_sp, lm_sp, mtp_sp, _R, _R, _R, _R, _R, _R, _R),
+                (_R, _R, _R, _R, kv_sp, emb_sp, lm_sp, mtp_sp, _R, _R, _R, _R, _R, _R, _R),
                 (_R, _R, _R, kv_sp, hc_sp),
             )(
                 drafts_prev,
@@ -890,7 +1072,6 @@ class Qwen38Engine:
                 a,
                 h_backbone,
                 mtp_kvs,
-                h_carries,
                 embed_w,
                 lm_w,
                 mtp_p,
@@ -977,6 +1158,63 @@ class Qwen38Engine:
 
         return self._jit(_fn, f"restore_chunk_l{n_kv_layers}", (0,))
 
+    # ---- Host helpers for cache packing & input validation ----
+
+    def _place_tokens_1d(self, tokens: jax.Array | np.ndarray, sh_r: NamedSharding) -> jax.Array:
+        if isinstance(tokens, jax.Array):
+            if tokens.ndim != 1 or tokens.shape[0] <= 0:
+                raise ValueError(f"Expected non-empty 1D tokens, got shape {tokens.shape}")
+            if tokens.dtype == jnp.int32 and tokens.sharding == sh_r:
+                return tokens
+            return jax.device_put(tokens.astype(jnp.int32), sh_r)
+        tok_np = np.asarray(tokens, dtype=np.int32)
+        if tok_np.ndim != 1 or tok_np.shape[0] <= 0:
+            raise ValueError(f"Expected non-empty 1D tokens, got shape {tok_np.shape}")
+        return jax.device_put(tok_np, sh_r)
+
+    def _pack_block_caches(
+        self, caches_list: list[dict[str, Any]], b_idx: int
+    ) -> tuple[list[dict[str, jax.Array]], list[list[dict[str, jax.Array]]]]:
+        kv_b = [c["kv"][b_idx] for c in caches_list]
+        gdn_b = [[c["gdn"][b_idx][g] for c in caches_list] for g in range(self.cfg.gdn_per_block)]
+        return kv_b, gdn_b
+
+    def _unpack_block_gdn(
+        self, caches_list: list[dict[str, Any]], new_gdn_all: list[list[dict[str, jax.Array]]]
+    ) -> None:
+        bsz = len(caches_list)
+        g_per = self.cfg.gdn_per_block
+        g_cursor = 0
+        for b_idx in range(self.cfg.num_superblocks):
+            blk_gdns = new_gdn_all[g_cursor : g_cursor + g_per]
+            g_cursor += g_per
+            for row in range(bsz):
+                caches_list[row]["gdn"][b_idx] = [blk_gdns[g][row] for g in range(g_per)]
+
+    def _validate_positions(
+        self,
+        positions: Sequence[int] | np.ndarray,
+        bsz: int,
+        *,
+        min_pos: int,
+        max_pos_exclusive: int,
+    ) -> np.ndarray:
+        pos_np = np.asarray(positions, dtype=np.int32).reshape(-1)
+        if pos_np.shape != (bsz,):
+            raise ValueError(f"Expected {bsz} positions, got shape {pos_np.shape}")
+        if np.any(pos_np < min_pos) or np.any(pos_np >= max_pos_exclusive):
+            raise ValueError(
+                f"positions {pos_np.tolist()} out of valid range [{min_pos}, {max_pos_exclusive})"
+            )
+        return pos_np
+
+    def _validate_chunk_idx(self, chunk_idx: int) -> int:
+        idx = int(chunk_idx)
+        n_chunks = self.cfg.max_len // self.cfg.snap_chunk
+        if not (0 <= idx < n_chunks):
+            raise ValueError(f"chunk_idx {idx} out of range [0, {n_chunks})")
+        return idx
+
     # ---- Public Execution API ----
 
     def prefill_piece(
@@ -993,13 +1231,23 @@ class Qwen38Engine:
         Returns sharded `logits_last_local` (`fp32[1, V_local]`) ready for `sample_first_token()`.
         """
         sh_r = NamedSharding(self.mesh, _R)
-        tok_arr = jax.device_put(np.asarray(tokens, dtype=np.int32), sh_r)
-        pos_arr = jax.device_put(np.int32(pos), sh_r)
-        val_arr = jax.device_put(np.int32(valid_len), sh_r)
+        tok_arr = self._place_tokens_1d(tokens, sh_r)
+        t_len = int(tok_arr.shape[0])
+        pos_i = int(pos)
+        val_i = int(valid_len)
+        if not (0 <= val_i <= t_len):
+            raise ValueError(f"valid_len {val_i} out of range [0, {t_len}]")
+        if pos_i < 0 or pos_i + val_i > self.cfg.max_len:
+            raise ValueError(f"prefill slice [pos={pos_i}, pos+valid_len={pos_i + val_i}] exceeds max_len={self.cfg.max_len}")
 
-        emb_prog = self._get_prog(("prefill_embed",), lambda: self._build_embed("prefill_embed"))
-        blk_prog = self._get_prog(("prefill_block", mode), lambda: self._build_prefill_block(mode))
-        head_prog = self._get_prog(("prefill_head", self.has_mtp), lambda: self._build_prefill_head(self.has_mtp))
+        pos_arr = jax.device_put(np.int32(pos_i), sh_r)
+        val_arr = jax.device_put(np.int32(val_i), sh_r)
+
+        emb_prog = self._get_prog(("prefill_embed", t_len), lambda: self._build_embed(f"prefill_embed_t{t_len}"))
+        blk_prog = self._get_prog(("prefill_block", mode, t_len), lambda: self._build_prefill_block(mode, t_len))
+        head_prog = self._get_prog(
+            ("prefill_head", self.has_mtp, t_len), lambda: self._build_prefill_head(self.has_mtp, t_len)
+        )
 
         x = emb_prog(tok_arr, self.params["embed"])
         for b_idx in range(self.cfg.num_superblocks):
@@ -1030,7 +1278,7 @@ class Qwen38Engine:
 
     def sample_first_token(self, logits_last_local: jax.Array, sampler: DeviceSampler) -> int:
         """Sample token #1 strictly on-chip via DeviceSampler (zero full-vocab host transfer)."""
-        temp, top_p, top_k, key = sampler.bind(self.mesh)
+        temp, top_p, top_k, key = sampler.bind_rows(self.mesh, 1)
         prog = self._get_prog(("sample_logits",), self._build_sample_logits)
         toks, next_key = prog(logits_last_local, temp, top_p, top_k, key)
         sampler.advance(next_key)
@@ -1048,12 +1296,18 @@ class Qwen38Engine:
         Note: When `self.has_mtp`, callers must pass `positions[b] >= 1` (warmup uses `[1] * B`).
         Returns `np.ndarray` of shape `(B,)` (`int32`) sampled tokens.
         """
-        bsz = len(caches_list)
+        bsz = _validate_batch_caches(caches_list)
+        min_pos = 1 if self.has_mtp else 0
+        pos_np = self._validate_positions(positions, bsz, min_pos=min_pos, max_pos_exclusive=self.cfg.max_len)
+        tok_np = np.asarray(tokens, dtype=np.int32).reshape(-1)
+        if tok_np.shape != (bsz,):
+            raise ValueError(f"Expected {bsz} tokens, got shape {tok_np.shape}")
+        temp, top_p, top_k, key = sampler.bind_rows(self.mesh, bsz)
+
         sh_r = NamedSharding(self.mesh, _R)
-        tok_arr = jax.device_put(np.asarray(tokens, dtype=np.int32).reshape(bsz), sh_r)
-        pos_arr = jax.device_put(np.asarray(positions, dtype=np.int32).reshape(bsz), sh_r)
+        tok_arr_2d = jax.device_put(tok_np.reshape(bsz, 1), sh_r)
+        pos_arr = jax.device_put(pos_np, sh_r)
         val_arr = jax.device_put(np.ones((bsz,), dtype=np.int32), sh_r)
-        temp, top_p, top_k, key = sampler.bind(self.mesh)
 
         emb_prog = self._get_prog(("decode_embed_rows", bsz), lambda: self._build_embed(f"decode_embed_rows_b{bsz}"))
         blk_prog = self._get_prog(("decode_block_rows", bsz), lambda: self._build_decode_block_rows(bsz))
@@ -1061,10 +1315,9 @@ class Qwen38Engine:
             ("decode_head_rows", bsz, self.has_mtp), lambda: self._build_decode_head_rows(bsz, self.has_mtp)
         )
 
-        x = emb_prog(tok_arr[:, None], self.params["embed"])  # [B, 1, D]
+        x = emb_prog(tok_arr_2d, self.params["embed"])  # [B, 1, D]
         for b_idx in range(self.cfg.num_superblocks):
-            kv_b = [c["kv"][b_idx] for c in caches_list]
-            gdn_b = [[c["gdn"][b_idx][g] for c in caches_list] for g in range(self.cfg.gdn_per_block)]
+            kv_b, gdn_b = self._pack_block_caches(caches_list, b_idx)
             x, new_kvs, new_gdns = blk_prog(x, self.params["blocks"][b_idx], kv_b, gdn_b, pos_arr, val_arr)
             for row in range(bsz):
                 caches_list[row]["kv"][b_idx] = new_kvs[row]
@@ -1074,7 +1327,7 @@ class Qwen38Engine:
             mkvs = [c["mtp_kv"] for c in caches_list]
             hcs = [c["h_carry"] for c in caches_list]
             next_toks, new_mkvs, new_hcs, next_key = head_prog(
-                tok_arr,
+                tok_arr_2d,
                 x,
                 mkvs,
                 hcs,
@@ -1109,11 +1362,16 @@ class Qwen38Engine:
         """Bootstrap MTP drafts `(drafts [B,3], cand [B,3,K_d], q [B,3,K_d])` for B sequences."""
         if not self.has_mtp:
             raise RuntimeError("MTP is disabled or mtp weights are not loaded")
-        bsz = len(caches_list)
+        bsz = _validate_batch_caches(caches_list)
+        pos_np = self._validate_positions(positions, bsz, min_pos=1, max_pos_exclusive=self.cfg.max_len)
+        anc_np = np.asarray(anchor_tokens, dtype=np.int32).reshape(-1)
+        if anc_np.shape != (bsz,):
+            raise ValueError(f"Expected {bsz} anchor_tokens, got shape {anc_np.shape}")
+        temp, top_p, top_k, key = sampler.bind_rows(self.mesh, bsz)
+
         sh_r = NamedSharding(self.mesh, _R)
-        anc_arr = jax.device_put(np.asarray(anchor_tokens, dtype=np.int32).reshape(bsz), sh_r)
-        pos_arr = jax.device_put(np.asarray(positions, dtype=np.int32).reshape(bsz), sh_r)
-        temp, top_p, top_k, key = sampler.bind(self.mesh)
+        anc_arr = jax.device_put(anc_np, sh_r)
+        pos_arr = jax.device_put(pos_np, sh_r)
 
         prog = self._get_prog(("mtp_start_rows", bsz), lambda: self._build_mtp_start_rows(bsz))
         mkvs = [c["mtp_kv"] for c in caches_list]
@@ -1156,7 +1414,7 @@ class Qwen38Engine:
         positions: Sequence[int] | np.ndarray,
         sampler: DeviceSampler,
         *,
-        stop_ids: tuple[int, ...] = (),
+        stop_ids: Sequence[int] = (),
     ) -> tuple[np.ndarray, np.ndarray, jax.Array, jax.Array, jax.Array]:
         """Run one complete 3-phase MTP speculative cycle for B heterogeneous sequences.
 
@@ -1166,30 +1424,38 @@ class Qwen38Engine:
         """
         if not self.has_mtp:
             raise RuntimeError("MTP is disabled or mtp weights are not loaded")
-        bsz = len(caches_list)
-        sh_r = NamedSharding(self.mesh, _R)
-        anc_arr = jax.device_put(np.asarray(anchor_tokens, dtype=np.int32).reshape(bsz), sh_r)
-        pos_arr = jax.device_put(np.asarray(positions, dtype=np.int32).reshape(bsz), sh_r)
-        val_4 = jax.device_put(np.full((bsz,), 4, dtype=np.int32), sh_r)
-        toks_4 = jnp.concatenate([anc_arr[:, None], drafts.astype(jnp.int32)], axis=1)  # [B, 4]
-        temp, top_p, top_k, key = sampler.bind(self.mesh)
-        stop_tuple = tuple(int(s) for s in stop_ids)
 
-        emb_prog = self._get_prog(("verify_embed_rows", bsz), lambda: self._build_embed(f"verify_embed_rows_b{bsz}"))
+        # Validate ALL inputs BEFORE Phase 1 donates/mutates any KV cache
+        bsz = _validate_batch_caches(caches_list)
+        pos_np = self._validate_positions(positions, bsz, min_pos=1, max_pos_exclusive=self.cfg.max_len - 3)
+        anc_np = np.asarray(anchor_tokens, dtype=np.int32).reshape(-1)
+        if anc_np.shape != (bsz,):
+            raise ValueError(f"Expected {bsz} anchor_tokens, got shape {anc_np.shape}")
+        if drafts.shape != (bsz, 3):
+            raise ValueError(f"Expected drafts shape {(bsz, 3)}, got {drafts.shape}")
+        if cand.ndim != 3 or cand.shape[:2] != (bsz, 3) or q.shape != cand.shape:
+            raise ValueError(f"Expected cand/q shape (B={bsz}, 3, K_d), got cand={cand.shape}, q={q.shape}")
+        stop_np = pack_stop_ids(stop_ids)
+        temp, top_p, top_k, key = sampler.bind_rows(self.mesh, bsz)
+
+        sh_r = NamedSharding(self.mesh, _R)
+        anc_arr = jax.device_put(anc_np, sh_r)
+        pos_arr = jax.device_put(pos_np, sh_r)
+        val_4 = jax.device_put(np.full((bsz,), 4, dtype=np.int32), sh_r)
+        stop_arr = jax.device_put(stop_np, sh_r)
+
+        emb_prog = self._get_prog(("verify_embed_rows", bsz), lambda: self._build_verify_embed_rows(bsz))
         ver_blk = self._get_prog(("verify_block_rows", bsz), lambda: self._build_verify_block_rows(bsz))
         ver_head = self._get_prog(("verify_head_rows", bsz), lambda: self._build_verify_head_rows(bsz))
-        acc_prog = self._get_prog(
-            ("spec_accept_replay", bsz, stop_tuple), lambda: self._build_spec_accept_and_replay(bsz, stop_tuple)
-        )
+        acc_prog = self._get_prog(("spec_accept_replay", bsz), lambda: self._build_spec_accept_and_replay(bsz))
         prop_prog = self._get_prog(("mtp_propose_rows", bsz), lambda: self._build_mtp_propose_rows(bsz))
 
         # --- Phase 1: 16 x verify_block_rows (kv donated, gdn NOT donated) ---
-        x = emb_prog(toks_4, self.params["embed"])  # [B, 4, D]
+        x = emb_prog(anc_arr, drafts, self.params["embed"])  # [B, 4, D]
         kins_all: list[list[dict[str, jax.Array]]] = []
         gdn_states_all: list[list[dict[str, jax.Array]]] = []
         for b_idx in range(self.cfg.num_superblocks):
-            kv_b = [c["kv"][b_idx] for c in caches_list]
-            gdn_b = [[c["gdn"][b_idx][g] for c in caches_list] for g in range(self.cfg.gdn_per_block)]
+            kv_b, gdn_b = self._pack_block_caches(caches_list, b_idx)
             x, new_kvs, kins_blk = ver_blk(x, self.params["blocks"][b_idx], kv_b, gdn_b, pos_arr, val_4)
             for row in range(bsz):
                 caches_list[row]["kv"][b_idx] = new_kvs[row]
@@ -1200,25 +1466,18 @@ class Qwen38Engine:
 
         # --- Phase 2: 1 x spec_accept_and_replay (donates all 48 GDN states in 1 dispatch) ---
         a, bonus, new_gdn_all, k_d0, k_d1, k_d2, next_key = acc_prog(
-            logits_target, drafts, cand, q, gdn_states_all, kins_all, temp, top_p, top_k, key
+            logits_target, drafts, cand, q, gdn_states_all, kins_all, temp, top_p, top_k, stop_arr, key
         )
-        g_cursor = 0
-        for b_idx in range(self.cfg.num_superblocks):
-            blk_gdns = new_gdn_all[g_cursor : g_cursor + self.cfg.gdn_per_block]
-            g_cursor += self.cfg.gdn_per_block
-            for row in range(bsz):
-                caches_list[row]["gdn"][b_idx] = [blk_gdns[g][row] for g in range(self.cfg.gdn_per_block)]
+        self._unpack_block_gdn(caches_list, new_gdn_all)
 
         # --- Phase 3: 1 x mtp_propose_rows (donates mtp_kvs, updates h_carry[b] = h_backbone[b, a[b]]) ---
         mkvs = [c["mtp_kv"] for c in caches_list]
-        hcs = [c["h_carry"] for c in caches_list]
         next_drafts, next_cand, next_q, new_mkvs, new_hcs = prop_prog(
             drafts,
             bonus,
             a,
             h_backbone,
             mkvs,
-            hcs,
             self.params["embed"],
             self.params["lm_head"],
             self.params["mtp"],
@@ -1235,7 +1494,8 @@ class Qwen38Engine:
             caches_list[row]["h_carry"] = new_hcs[row]
 
         sampler.advance(next_key)
-        return np.asarray(a, dtype=np.int32), np.asarray(bonus, dtype=np.int32), next_drafts, next_cand, next_q
+        a_np, bonus_np = jax.device_get((a, bonus))
+        return np.asarray(a_np, dtype=np.int32), np.asarray(bonus_np, dtype=np.int32), next_drafts, next_cand, next_q
 
     def mtp_step(
         self,
@@ -1247,7 +1507,7 @@ class Qwen38Engine:
         pos: int,
         sampler: DeviceSampler,
         *,
-        stop_ids: tuple[int, ...] = (),
+        stop_ids: Sequence[int] = (),
     ) -> tuple[int, int, jax.Array, jax.Array, jax.Array]:
         """Single-sequence (B=1) wrapper around `mtp_step_rows`."""
         a, bonus, nd, nc, nq = self.mtp_step_rows(
@@ -1257,9 +1517,10 @@ class Qwen38Engine:
 
     def snapshot_chunk(self, cache: dict[str, Any], chunk_idx: int) -> list[dict[str, jax.Array]]:
         """Extract one fixed `snap_chunk` slice from all KV layers (backbone + MTP) WITHOUT donation."""
+        idx = self._validate_chunk_idx(chunk_idx)
         kv_layers = list(cache["kv"]) + ([cache["mtp_kv"]] if self.has_mtp else [])
         prog = self._get_prog(("snapshot_chunk", len(kv_layers)), lambda: self._build_snapshot_chunk(len(kv_layers)))
-        idx_arr = jax.device_put(np.int32(chunk_idx), NamedSharding(self.mesh, _R))
+        idx_arr = jax.device_put(np.int32(idx), NamedSharding(self.mesh, _R))
         return prog(kv_layers, idx_arr)
 
     def restore_chunk(
@@ -1269,9 +1530,12 @@ class Qwen38Engine:
         chunk_idx: int,
     ) -> None:
         """Restore one fixed `snap_chunk` slice into all KV layers (backbone + MTP) WITH donation."""
+        idx = self._validate_chunk_idx(chunk_idx)
         kv_layers = list(cache["kv"]) + ([cache["mtp_kv"]] if self.has_mtp else [])
+        if len(chunk_slices) != len(kv_layers):
+            raise ValueError(f"Expected {len(kv_layers)} chunk_slices, got {len(chunk_slices)}")
         prog = self._get_prog(("restore_chunk", len(kv_layers)), lambda: self._build_restore_chunk(len(kv_layers)))
-        idx_arr = jax.device_put(np.int32(chunk_idx), NamedSharding(self.mesh, _R))
+        idx_arr = jax.device_put(np.int32(idx), NamedSharding(self.mesh, _R))
         updated = prog(kv_layers, chunk_slices, idx_arr)
         n_bb = self.cfg.num_superblocks
         cache["kv"] = updated[:n_bb]
@@ -1287,7 +1551,7 @@ class Qwen38Engine:
         with_snapstore: bool = True,
     ) -> None:
         """Pre-compile all required AOT/JIT programs safely (uses pos=[1]*B for decode_rows!)."""
-        max_b = max(batch_sizes)
+        max_b = max(batch_sizes, default=1)
         caches = [self.alloc_cache() for _ in range(max_b)]
         sampler = DeviceSampler(temperature=0.0, top_p=1.0, top_k=0, seed=0)
         try:
@@ -1300,15 +1564,17 @@ class Qwen38Engine:
                 sl = self.snapshot_chunk(caches[0], 0)
                 self.restore_chunk(caches[0], sl, 0)
                 jax.block_until_ready(caches[0]["kv"])
+                delete_cache(sl)
+                del sl
 
             for bsz in batch_sizes:
                 sub = caches[:bsz]
-                sampler.set(np.zeros(bsz, np.float32), np.ones(bsz, np.float32), np.zeros(bsz, np.int32))
                 # CRITICAL (Spec §4.4.3): decode_rows warmup MUST use pos=[1]*B (never [0]*B) for MTP sync!
                 _ = self.decode_rows(sub, [0] * bsz, [1] * bsz, sampler)
                 if self.has_mtp and with_mtp:
                     dr, ca, q_p = self.mtp_start_rows(sub, [0] * bsz, [1] * bsz, sampler)
-                    _ = self.mtp_step_rows(sub, [0] * bsz, dr, ca, q_p, [1] * bsz, sampler)
+                    _, _, nd, _, _ = self.mtp_step_rows(sub, [0] * bsz, dr, ca, q_p, [1] * bsz, sampler)
+                    jax.block_until_ready(nd)
         finally:
             for c in caches:
                 delete_cache(c)
@@ -1316,6 +1582,7 @@ class Qwen38Engine:
 
 __all__ = [
     "DeviceSampler",
+    "MAX_STOP_IDS",
     "Qwen38Engine",
     "all_gather_tp",
     "alloc_empty_cache",
@@ -1327,8 +1594,10 @@ __all__ = [
     "device_sample",
     "embed_lookup",
     "gdn_layer_spec",
+    "kin_layer_spec",
     "kv_layer_spec",
     "make_mesh",
+    "pack_stop_ids",
     "param_specs",
     "spec_accept",
     "tp_psum",

@@ -242,3 +242,167 @@ def test_warmup_pos_ones_and_stochastic_mtp_sampling() -> None:
             anchor = bonus
     finally:
         delete_cache(cache)
+
+
+def test_mtp_max_len_boundary_heterogeneous_sampler_stop_id_and_flags() -> None:
+    """Verify OOB-safe mtp_kv near max_len, heterogeneous [B] sampler, runtime stop_ids, and alternate MTP flags."""
+    mesh = _get_mesh()
+
+    # 1. Context boundary: pos = max_len - 4 -> d=1 (max_len) & d=2 (max_len+1) must NOT overwrite slot max_len-1
+    cfg_small = _mini_mtp_cfg(weight_dtype="bf16", kv_dtype="bf16", gdn_backend="xla")
+    cfg_small = Cfg(
+        **{
+            **cfg_small.__dict__,
+            "max_len": 64,
+            "max_position_embeddings": 64,
+            "kv_block": 32,
+            "snap_chunk": 32,
+        }
+    )
+    params_s, specs_s = init_random_params(cfg_small, seed=606, mesh=mesh, has_mtp=True)
+    eng_s = Qwen38Engine(cfg_small, params_s, specs_s, mesh, n_cand_target=128, n_cand_draft=32, topk_chunk_size=128)
+    c_s = eng_s.alloc_cache()
+    samp_g = DeviceSampler(temperature=0.0, top_p=1.0, top_k=0, seed=0)
+    try:
+        prompt_60 = np.arange(1, 61, dtype=np.int32) % cfg_small.vocab_size
+        z0 = _prefill_streaming(eng_s, c_s, prompt_60, piece=32)
+        anc = eng_s.sample_first_token(z0, samp_g)
+        # mtp_start at pos=60 writes slots 59, 60, 61 (all < 64) and mtp_step(pos=60) succeeds cleanly
+        dr, ca, q_p = eng_s.mtp_start(c_s, anc, pos=60, sampler=samp_g)
+        a, bonus, _, _, _ = eng_s.mtp_step(c_s, anc, dr, ca, q_p, pos=60, sampler=samp_g)
+        assert 0 <= a <= 3 and 0 <= bonus < cfg_small.vocab_size
+        # Also verify mtp_start(pos=63): d=0 writes slot 62, d=1 writes slot 63, d=2 (slot 64 >= max_len) MUST drop
+        # without touching confirmed slot 63 (compare bit-for-bit against num_drafts=2!).
+        from engine.mtp import mtp_start_rows_local
+        from engine.engine import device_probs, kv_layer_spec
+
+        c_cmp = eng_s.alloc_cache()
+        try:
+            c_cmp["mtp_kv"] = jax.tree_util.tree_map(lambda a: a.copy(), c_s["mtp_kv"])
+            c_cmp["h_carry"] = c_s["h_carry"].copy()
+            sh_r = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+            anc_a = jax.device_put(np.asarray([bonus], np.int32), sh_r)
+            pos_a = jax.device_put(np.asarray([63], np.int32), sh_r)
+            t_d, tp_d, tk_d, k_d = DeviceSampler(0.0, 1.0, 0, seed=0).bind_rows(mesh, 1)
+            kv_sp = [kv_layer_spec(cfg_small)]
+            hc_sp = [jax.sharding.PartitionSpec()]
+            loc_s = eng_s.loc
+
+            def _run_nd(nd: int, mkv, hc):
+                return jax.jit(
+                    jax.shard_map(
+                        lambda a_l, m_l, h_l, e_l, lm_l, mp_l, p_l, t_l, tp_l, tk_l, key_l: mtp_start_rows_local(
+                            a_l,
+                            h_l,
+                            e_l,
+                            lm_l,
+                            mp_l,
+                            m_l,
+                            p_l,
+                            t_l,
+                            tp_l,
+                            tk_l,
+                            key_l,
+                            loc_s,
+                            probs_fn=lambda zl, tl, pl, kl, n_cand: device_probs(
+                                zl, tl, pl, kl, n_cand=n_cand, topk_chunk_size=128
+                            ),
+                            n_cand_draft=32,
+                            num_drafts=nd,
+                        ),
+                        mesh=mesh,
+                        in_specs=(
+                            jax.sharding.PartitionSpec(),
+                            kv_sp,
+                            hc_sp,
+                            specs_s["embed"],
+                            specs_s["lm_head"],
+                            specs_s["mtp"],
+                            jax.sharding.PartitionSpec(),
+                            jax.sharding.PartitionSpec(),
+                            jax.sharding.PartitionSpec(),
+                            jax.sharding.PartitionSpec(),
+                            jax.sharding.PartitionSpec(),
+                        ),
+                        out_specs=(
+                            jax.sharding.PartitionSpec(),
+                            jax.sharding.PartitionSpec(),
+                            jax.sharding.PartitionSpec(),
+                            kv_sp,
+                            jax.sharding.PartitionSpec(),
+                        ),
+                        check_vma=False,
+                    )
+                )(
+                    anc_a,
+                    [mkv],
+                    [hc],
+                    params_s["embed"],
+                    params_s["lm_head"],
+                    params_s["mtp"],
+                    pos_a,
+                    t_d,
+                    tp_d,
+                    tk_d,
+                    k_d,
+                )[3][0]
+
+            mkv_2 = _run_nd(2, c_s["mtp_kv"], c_s["h_carry"])
+            mkv_3 = _run_nd(3, c_cmp["mtp_kv"], c_cmp["h_carry"])
+            np.testing.assert_array_equal(np.asarray(mkv_3["k"])[:, 63, :], np.asarray(mkv_2["k"])[:, 63, :])
+            np.testing.assert_array_equal(np.asarray(mkv_3["v"])[:, 63, :], np.asarray(mkv_2["v"])[:, 63, :])
+        finally:
+            delete_cache(c_cmp)
+    finally:
+        delete_cache(c_s)
+
+    # 2. Heterogeneous per-row DeviceSampler [B=2] + distinct runtime stop_ids tuples + alternate MTP flags
+    cfg_alt = Cfg(
+        **{
+            **_mini_mtp_cfg(weight_dtype="bf16", kv_dtype="int8", gdn_backend="xla").__dict__,
+            "mtp_h_post_norm": False,
+            "mtp_recur_post_norm": False,
+            "mtp_rope_offset": 1,
+        }
+    )
+    params_a, specs_a = init_random_params(cfg_alt, seed=707, mesh=mesh, has_mtp=True)
+    eng_a = Qwen38Engine(cfg_alt, params_a, specs_a, mesh, n_cand_target=128, n_cand_draft=32, topk_chunk_size=128)
+
+    # Verify alternate MTP flags still match plain greedy backbone 100%
+    p_alt = np.array([2, 7, 19, 31, 45, 88], dtype=np.int32)
+    ref_alt = _generate_plain_greedy(eng_a, p_alt, n_tokens=8, piece=32)
+    got_alt = _generate_mtp_greedy(eng_a, p_alt, n_tokens=8, piece=32)
+    assert got_alt == ref_alt
+
+    # Heterogeneous B=2 sampler ([greedy, stochastic]) + distinct runtime stop_ids without recompiling
+    c0, c1 = eng_a.alloc_cache(), eng_a.alloc_cache()
+    try:
+        z_a = _prefill_streaming(eng_a, c0, p_alt, piece=32)
+        z_b = _prefill_streaming(eng_a, c1, p_alt[:4], piece=32)
+        t_a = eng_a.sample_first_token(z_a, DeviceSampler(0.0, 1.0, 0, seed=0))
+        t_b = eng_a.sample_first_token(z_b, DeviceSampler(0.8, 0.9, 16, seed=1))
+        het_sampler = DeviceSampler(temperature=[0.0, 0.8], top_p=[1.0, 0.9], top_k=[0, 16], seed=9)
+        pos_list = [len(p_alt), 4]
+
+        # Plain decode_rows with heterogeneous [B=2] sampler
+        nt = eng_a.decode_rows([c0, c1], [t_a, t_b], pos_list, het_sampler)
+        assert nt.shape == (2,)
+        pos_list = [p + 1 for p in pos_list]
+
+        # MTP start + 2 steps with DIFFERENT stop_ids tuples (triggers runtime stop_ids_arr, 1 AOT program)
+        dr, ca, q_p = eng_a.mtp_start_rows([c0, c1], nt.tolist(), pos_list, het_sampler)
+        forced_stop = int(np.asarray(dr)[0, 0])
+        a1, b1, dr, ca, q_p = eng_a.mtp_step_rows(
+            [c0, c1], nt.tolist(), dr, ca, q_p, pos_list, het_sampler, stop_ids=(forced_stop,)
+        )
+        # Row 0 had stop_id == drafts[0, 0], so accepted count MUST be 0 (stopped on draft 0!)
+        assert int(a1[0]) == 0
+        pos_list = [pos_list[i] + int(a1[i]) + 1 for i in range(2)]
+        a2, b2, _, _, _ = eng_a.mtp_step_rows(
+            [c0, c1], b1.tolist(), dr, ca, q_p, pos_list, het_sampler, stop_ids=(forced_stop ^ 1,)
+        )
+        assert np.all((a2 >= 0) & (a2 <= 3))
+        assert np.all((b2 >= 0) & (b2 < cfg_alt.vocab_size))
+    finally:
+        delete_cache(c0)
+        delete_cache(c1)

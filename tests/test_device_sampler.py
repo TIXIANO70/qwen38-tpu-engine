@@ -170,3 +170,114 @@ def test_spec_accept_sum_r_zero_fallback_stop_ids_and_unbiased_distribution() ->
     emp = np.bincount(emitted, minlength=5) / float(n_trials)
     max_tv = float(np.max(np.abs(emp - p_target)))
     assert max_tv < 0.03, f"Rejection sampling empirical dist {emp} drifted from target {p_target} (max_diff={max_tv:.4f})"
+
+
+def test_chunked_top_k_non_divisible_pad_and_neg_inf_unique_indices() -> None:
+    """Verify chunked_top_k with pad > 0 (V_local % chunk != 0), -inf rows, and NaN sanitization."""
+    rng = np.random.default_rng(77)
+    z_np = rng.standard_normal((3, 500)).astype(np.float32)  # 500 % 128 = 116 -> pad = 12 > 0
+    # Row 1: only 1 finite value, rest -inf (must still return k strictly distinct valid indices!)
+    z_np[1, :] = -np.inf
+    z_np[1, 10] = 2.5
+    # Row 2: contains NaN entries (must be treated as -inf, never winning top_k)
+    z_np[2, [0, 7, 130, 499]] = np.nan
+
+    k = 16
+    vals_c, idx_c = chunked_top_k(jnp.asarray(z_np), k, chunk_size=128)
+    vals_c_np = np.asarray(vals_c)
+    idx_c_np = np.asarray(idx_c)
+
+    # Row 0 matches exact lax.top_k bit-for-bit
+    vals_ref, idx_ref = lax.top_k(jnp.asarray(z_np[:1]), k)
+    np.testing.assert_array_equal(vals_c_np[:1], np.asarray(vals_ref))
+    np.testing.assert_array_equal(idx_c_np[:1], np.asarray(idx_ref))
+
+    # Row 1: unique in-range indices (no duplicated index 0, no OOB padding index >= 500)
+    assert idx_c_np[1, 0] == 10
+    assert len(set(idx_c_np[1].tolist())) == k
+    assert np.all((idx_c_np[1] >= 0) & (idx_c_np[1] < 500))
+
+    # Row 2: zero NaNs in returned values and none of the NaN indices selected
+    assert np.all(np.isfinite(vals_c_np[2]))
+    assert set(idx_c_np[2].tolist()).isdisjoint({0, 7, 130, 499})
+
+
+def test_radix_topk_wide_span_nan_chip0_draft_recall_and_top_p_support() -> None:
+    """Verify exact 32-bit uint32 radix top_k on -1e30/-1e9 spans, NaN immunity, Chip-0 draft recall, and top_p."""
+    mesh = _get_mesh()
+    sh_v = NamedSharding(mesh, P(None, ("kv", "rep")))
+    sh_r = NamedSharding(mesh, P())
+
+    # 1. Wide dynamic range (-1e9 and -1e30 suppression) + NaN immunity
+    z_wide = np.zeros((3, 512), dtype=np.float32)
+    z_wide[0] = np.linspace(1.0, 2.0, 512, dtype=np.float32)
+    z_wide[0, 0] = -1e9
+    z_wide[1] = np.linspace(1.0, 2.0, 512, dtype=np.float32)
+    z_wide[1, 0] = -1e30
+    z_wide[2] = np.linspace(1.0, 2.0, 512, dtype=np.float32)
+    z_wide[2, 5] = np.nan
+
+    run_target = jax.jit(
+        jax.shard_map(
+            lambda zl, t, tp, tk: device_probs(zl, t, tp, tk, n_cand=256, topk_chunk_size=64),
+            mesh=mesh,
+            in_specs=(P(None, ("kv", "rep")), P(), P(), P()),
+            out_specs=(P(), P()),
+            check_vma=False,
+        )
+    )
+    gidx_w, p_w = run_target(
+        jax.device_put(jnp.asarray(z_wide), sh_v),
+        jax.device_put(jnp.float32(1.0), sh_r),
+        jax.device_put(jnp.float32(1.0), sh_r),
+        jax.device_put(jnp.int32(10), sh_r),
+    )
+    p_w_np = np.asarray(p_w)
+    assert np.all(np.isfinite(p_w_np))
+    for r in range(3):
+        assert int(np.sum(p_w_np[r] > 0.0)) == 10, f"Row {r} failed exact top_k=10 under wide span/NaN"
+        np.testing.assert_allclose(p_w_np[r].sum(), 1.0, atol=1e-5)
+
+    # 2. Chip-0-concentrated BPE top-20 recall with compact draft pool (n_cand=64 under TP=8)
+    z_c0 = np.full((1, 512), -10.0, dtype=np.float32)
+    z_c0[0, :20] = np.linspace(5.0, 3.0, 20, dtype=np.float32)
+    run_draft = jax.jit(
+        jax.shard_map(
+            lambda zl: device_probs(zl, jnp.float32(1.0), jnp.float32(1.0), jnp.int32(20), n_cand=64, topk_chunk_size=64),
+            mesh=mesh,
+            in_specs=P(None, ("kv", "rep")),
+            out_specs=(P(), P()),
+            check_vma=False,
+        )
+    )
+    gidx_d, p_d = run_draft(jax.device_put(jnp.asarray(z_c0), sh_v))
+    assert gidx_d.shape == (1, 64)
+    kept_ids = set(np.asarray(gidx_d)[0][np.asarray(p_d)[0] > 0.0].tolist())
+    assert kept_ids == set(range(20)), f"Expected 20/20 Chip-0 recall, got {len(kept_ids & set(range(20)))}/20"
+
+    # 3. Analytical intermediate top_p = 0.8 support check (exact known probabilities [0.5, 0.35, 0.1, 0.05])
+    probs_known = np.array([0.50, 0.35, 0.10, 0.05], dtype=np.float32)
+    z_tp = np.full((1, 512), -50.0, dtype=np.float32)
+    z_tp[0, :4] = np.log(probs_known)
+    gidx_tp, p_tp = run_target(
+        jax.device_put(jnp.asarray(z_tp), sh_v),
+        jax.device_put(jnp.float32(1.0), sh_r),
+        jax.device_put(jnp.float32(0.80), sh_r),
+        jax.device_put(jnp.int32(4), sh_r),
+    )
+    kept_tp = set(np.asarray(gidx_tp)[0][np.asarray(p_tp)[0] > 0.0].tolist())
+    assert kept_tp == {0, 1}, f"Expected top_p=0.80 nucleus {{0, 1}} (mass 0.85), got {kept_tp}"
+
+    # 4. DeviceSampler validation and canonical bind_rows(mesh, bsz)
+    with pytest.raises(ValueError, match="finite"):
+        DeviceSampler(temperature=float("nan"))
+    with pytest.raises(ValueError, match="top_p"):
+        DeviceSampler(top_p=-0.1)
+    with pytest.raises(ValueError, match="Incompatible"):
+        DeviceSampler(temperature=[0.5, 0.8], top_p=[0.9, 0.9, 0.9])
+
+    s_vec = DeviceSampler(temperature=[0.0, 0.8], top_p=[1.0, 0.9], top_k=[0, 20], seed=1)
+    t_b, tp_b, tk_b, _ = s_vec.bind_rows(mesh, 2)
+    assert t_b.shape == tp_b.shape == tk_b.shape == (2,)
+    with pytest.raises(ValueError, match="expected 1 or 1"):
+        s_vec.bind_rows(mesh, 1)

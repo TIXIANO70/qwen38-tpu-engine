@@ -174,6 +174,48 @@ class SafeTensorsMmap:
     def __contains__(self, name: str) -> bool:
         return name in self._weight_map
 
+    @staticmethod
+    def _parse_tensor_meta(
+        name: str,
+        meta: Any,
+        shard_name: str,
+        data_base: int,
+        mm_len: int,
+    ) -> tuple[np.dtype[Any], tuple[int, ...], int, int]:
+        if not isinstance(meta, dict):
+            raise KeyError(f"Tensor {name} missing from header of {shard_name}")
+
+        dtype_str = meta.get("dtype")
+        if not isinstance(dtype_str, str) or dtype_str not in _SAFETENSORS_DTYPES:
+            raise ValueError(f"Unsupported SafeTensors dtype {dtype_str!r} for {name}")
+        dt = _SAFETENSORS_DTYPES[dtype_str]
+
+        raw_shape = meta.get("shape")
+        if not isinstance(raw_shape, list) or not all(_is_strict_int(d) and d >= 0 for d in raw_shape):
+            raise ValueError(f"Invalid tensor shape {raw_shape!r} for {name}")
+        shape = tuple(raw_shape)
+
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not _is_strict_int(offsets[0])
+            or not _is_strict_int(offsets[1])
+        ):
+            raise ValueError(f"Invalid data_offsets {offsets!r} for {name}")
+        start, end = offsets[0], offsets[1]
+        n_bytes = end - start
+        n_elems = math.prod(shape)
+        expected_bytes = n_elems * dt.itemsize
+        if start < 0 or end < start or data_base + end > mm_len:
+            raise ValueError(f"Out-of-bounds data_offsets {(start, end)} for {name} in {shard_name}")
+        if n_bytes != expected_bytes:
+            raise ValueError(
+                f"Byte length mismatch for {name}: offsets give {n_bytes}, "
+                f"shape {shape} * {dt} expects {expected_bytes}"
+            )
+        return dt, shape, start, n_elems
+
     def read_tensor(self, name: str) -> np.ndarray:
         """Read and return an owned NumPy copy of the named tensor.
 
@@ -184,40 +226,10 @@ class SafeTensorsMmap:
         shard_path = self._weight_map[name]
         with self._lock:
             mm, data_base, header = self._open_shard_locked(shard_path)
-            meta = header.get(name)
-            if not isinstance(meta, dict):
-                raise KeyError(f"Tensor {name} missing from header of {shard_path.name}")
-
-            dtype_str = meta.get("dtype")
-            if not isinstance(dtype_str, str) or dtype_str not in _SAFETENSORS_DTYPES:
-                raise ValueError(f"Unsupported SafeTensors dtype {dtype_str!r} for {name}")
-            dt = _SAFETENSORS_DTYPES[dtype_str]
-
-            raw_shape = meta.get("shape")
-            if not isinstance(raw_shape, list) or not all(_is_strict_int(d) and d >= 0 for d in raw_shape):
-                raise ValueError(f"Invalid tensor shape {raw_shape!r} for {name}")
-            shape = tuple(raw_shape)
-
-            offsets = meta.get("data_offsets")
-            if (
-                not isinstance(offsets, list)
-                or len(offsets) != 2
-                or not _is_strict_int(offsets[0])
-                or not _is_strict_int(offsets[1])
-            ):
-                raise ValueError(f"Invalid data_offsets {offsets!r} for {name}")
-            start, end = offsets[0], offsets[1]
-            n_bytes = end - start
-            n_elems = math.prod(shape)
-            expected_bytes = n_elems * dt.itemsize
-            if start < 0 or end < start or data_base + end > len(mm):
-                raise ValueError(f"Out-of-bounds data_offsets {(start, end)} for {name} in {shard_path.name}")
-            if n_bytes != expected_bytes:
-                raise ValueError(
-                    f"Byte length mismatch for {name}: offsets give {n_bytes}, "
-                    f"shape {shape} * {dt} expects {expected_bytes}"
-                )
-            if n_bytes == 0:
+            dt, shape, start, n_elems = self._parse_tensor_meta(
+                name, header.get(name), shard_path.name, data_base, len(mm)
+            )
+            if n_elems == 0:
                 return np.empty(shape, dtype=dt)
 
             view = np.frombuffer(mm, dtype=dt, count=n_elems, offset=data_base + start)

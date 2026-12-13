@@ -148,6 +148,50 @@ def _gdn_kernel(
             ns_ref[j] = states[j]
 
 
+def _validate_pallas_gdn_inputs(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    z: jax.Array,
+    state: jax.Array,
+    gdn_norm: jax.Array,
+    exp_g: jax.Array,
+    beta: jax.Array,
+    *,
+    rec_prec: str,
+    interpret: bool,
+) -> tuple[int, int, int, int, int]:
+    """Validate shapes, precision, and TPU Mosaic alignment before pallas_call lowering."""
+    if rec_prec not in ("f32", "bf16"):
+        raise ValueError(f"rec_prec must be 'f32' or 'bf16', got {rec_prec!r}")
+    if q.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"Expected 4D q and v tensors, got q.shape={q.shape}, v.shape={v.shape}")
+
+    bsz, t_len, h_qk_local, hd_gdn = q.shape
+    h_v_local = v.shape[2]
+    if t_len <= 0 or t_len > _SUBLANE_PAD:
+        raise ValueError(f"pallas_gdn_core supports 1 <= T <= {_SUBLANE_PAD}, got T={t_len}")
+    if h_v_local % h_qk_local != 0:
+        raise ValueError(f"h_v_local ({h_v_local}) must be divisible by h_qk_local ({h_qk_local})")
+    if not interpret and hd_gdn % 128 != 0:
+        raise ValueError(f"TPU Mosaic requires hd_gdn % 128 == 0, got {hd_gdn}")
+
+    # Validate exact input shapes before flattening exp_g/beta into 1D SMEM
+    if k.shape != (bsz, t_len, h_qk_local, hd_gdn):
+        raise ValueError(f"Expected k.shape == {(bsz, t_len, h_qk_local, hd_gdn)}, got {k.shape}")
+    if v.shape != (bsz, t_len, h_v_local, hd_gdn) or z.shape != (bsz, t_len, h_v_local, hd_gdn):
+        raise ValueError(f"Expected v/z shape {(bsz, t_len, h_v_local, hd_gdn)}, got v={v.shape}, z={z.shape}")
+    if state.shape != (bsz, h_v_local, hd_gdn, hd_gdn):
+        raise ValueError(f"Expected state.shape == {(bsz, h_v_local, hd_gdn, hd_gdn)}, got {state.shape}")
+    if gdn_norm.shape != (hd_gdn,):
+        raise ValueError(f"Expected gdn_norm.shape == {(hd_gdn,)}, got {gdn_norm.shape}")
+    if exp_g.shape != (bsz, t_len, h_v_local) or beta.shape != (bsz, t_len, h_v_local):
+        raise ValueError(
+            f"Expected exp_g/beta shape {(bsz, t_len, h_v_local)}, got exp_g={exp_g.shape}, beta={beta.shape}"
+        )
+    return bsz, t_len, h_qk_local, h_v_local, hd_gdn
+
+
 def pallas_gdn_core(
     q: jax.Array,
     k: jax.Array,
@@ -186,33 +230,9 @@ def pallas_gdn_core(
     Returns:
         (y [B, T, H_v_local, hd_gdn] in z.dtype, new_state [B, H_v_local, hd_gdn, hd_gdn] fp32).
     """
-    if rec_prec not in ("f32", "bf16"):
-        raise ValueError(f"rec_prec must be 'f32' or 'bf16', got {rec_prec!r}")
-    if q.ndim != 4 or v.ndim != 4:
-        raise ValueError(f"Expected 4D q and v tensors, got q.shape={q.shape}, v.shape={v.shape}")
-
-    bsz, t_len, h_qk_local, hd_gdn = q.shape
-    h_v_local = v.shape[2]
-    if t_len <= 0 or t_len > _SUBLANE_PAD:
-        raise ValueError(f"pallas_gdn_core supports 1 <= T <= {_SUBLANE_PAD}, got T={t_len}")
-    if h_v_local % h_qk_local != 0:
-        raise ValueError(f"h_v_local ({h_v_local}) must be divisible by h_qk_local ({h_qk_local})")
-    if not interpret and hd_gdn % 128 != 0:
-        raise ValueError(f"TPU Mosaic requires hd_gdn % 128 == 0, got {hd_gdn}")
-
-    # Validate exact input shapes before flattening exp_g/beta into 1D SMEM
-    if k.shape != (bsz, t_len, h_qk_local, hd_gdn):
-        raise ValueError(f"Expected k.shape == {(bsz, t_len, h_qk_local, hd_gdn)}, got {k.shape}")
-    if v.shape != (bsz, t_len, h_v_local, hd_gdn) or z.shape != (bsz, t_len, h_v_local, hd_gdn):
-        raise ValueError(f"Expected v/z shape {(bsz, t_len, h_v_local, hd_gdn)}, got v={v.shape}, z={z.shape}")
-    if state.shape != (bsz, h_v_local, hd_gdn, hd_gdn):
-        raise ValueError(f"Expected state.shape == {(bsz, h_v_local, hd_gdn, hd_gdn)}, got {state.shape}")
-    if gdn_norm.shape != (hd_gdn,):
-        raise ValueError(f"Expected gdn_norm.shape == {(hd_gdn,)}, got {gdn_norm.shape}")
-    if exp_g.shape != (bsz, t_len, h_v_local) or beta.shape != (bsz, t_len, h_v_local):
-        raise ValueError(
-            f"Expected exp_g/beta shape {(bsz, t_len, h_v_local)}, got exp_g={exp_g.shape}, beta={beta.shape}"
-        )
+    bsz, t_len, h_qk_local, h_v_local, hd_gdn = _validate_pallas_gdn_inputs(
+        q, k, v, z, state, gdn_norm, exp_g, beta, rec_prec=rec_prec, interpret=interpret
+    )
 
     gqa_gdn = h_v_local // h_qk_local
     pad_t = _SUBLANE_PAD - t_len
