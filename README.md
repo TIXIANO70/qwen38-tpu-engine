@@ -51,7 +51,10 @@ Requires an authenticated Kaggle CLI (`~/.kaggle/kaggle.json`, mode `0600`) and 
 ```bash
 # 1. Optional one-time build of reusable AOT (.jaxexp) + XLA cache_bundle dataset (< 20.5 GB)
 python3 kaggle/launch.py build-cache --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3
-# Download kernel output (`kaggle kernels output <user>/qwen38-cache-builder -p out`) and publish `out/cache_bundle` as a private Kaggle dataset.
+# Download kernel output and publish `out/cache_bundle` preserving nested `exported/` and `jax_cache/` dirs:
+kaggle kernels output <user>/qwen38-cache-builder -p out
+kaggle datasets init -p out/cache_bundle  # edit dataset-metadata.json (id: "<user>/qwen38-cache-bundle")
+kaggle datasets create -p out/cache_bundle --dir-mode tar
 
 # 2. Launch serving session on Kaggle TPU v5e-8 (with or without --cache-dataset)
 python3 kaggle/launch.py serve --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3 \
@@ -113,6 +116,10 @@ Requiere Kaggle CLI autenticado (`~/.kaggle/kaggle.json` con permisos `0600`) y 
 ```bash
 # 1. (Opcional, una sola vez) Compilar dataset reutilizable de caché AOT + XLA (< 20.5 GB)
 python3 kaggle/launch.py build-cache --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3
+# Descargar salida del kernel y subir `out/cache_bundle` preservando subdirectorios `exported/` y `jax_cache/`:
+kaggle kernels output <usuario>/qwen38-cache-builder -p out
+kaggle datasets init -p out/cache_bundle  # editar dataset-metadata.json (id: "<usuario>/qwen38-cache-bundle")
+kaggle datasets create -p out/cache_bundle --dir-mode tar
 
 # 2. Desplegar el servidor en Kaggle TPU v5e-8 (el api_key nunca viaja por ntfy.sh; vive en ~/.qwen38-tpu-engine.json 0600)
 python3 kaggle/launch.py serve --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3 \
