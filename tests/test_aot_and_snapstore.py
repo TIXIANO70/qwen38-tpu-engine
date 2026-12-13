@@ -768,7 +768,7 @@ def test_scheduler_continuous_batching_mtp_prefix_budget_and_cancellation() -> N
         assert r_c1.out == ref_a and r_c2.out == ref_b
 
         # 2e. Thinking budget forces `forced_ids` cleanly (exiting MTP before budget boundary)
-        think_end_id = 250
+        think_end_id = next(t for t in range(250, 256) if t not in ref_a[:2])
         forced_seq = [249, think_end_id, 248]
         r_bud = sched.submit(
             Request(
@@ -782,9 +782,7 @@ def test_scheduler_continuous_batching_mtp_prefix_budget_and_cancellation() -> N
         )
         assert r_bud.done.wait(timeout=60)
         assert r_bud.error is None
-        # Unless think_end_id happened organically in first 2 tokens, forced_seq must appear right after token #2
-        if think_end_id not in r_bud.out[:2]:
-            assert r_bud.out[2 : 2 + len(forced_seq)] == forced_seq
+        assert r_bud.out[2 : 2 + len(forced_seq)] == forced_seq
 
         # 2f. Atomic max_queue=2 rejection (QueueFullError -> "queue_full") while paused
         assert sched.pause(timeout=10.0)
@@ -856,3 +854,403 @@ def test_scheduler_continuous_batching_mtp_prefix_budget_and_cancellation() -> N
         sched.stop()
         assert sched._grave is None
         assert len(sched.live) == 0 and len(sched.active) == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 4 Hardening Tests (P0/P1/SEC/CAL/TST audit remediations)
+# ---------------------------------------------------------------------------
+
+
+def test_aot_error_paths_corrupt_multidir_str_readdirs_flags_and_flatbuffers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify corrupt .jaxexp fallback, multi-read_dirs, str read_dirs guard, export cleanup, and flags when context=None."""
+    pytest.importorskip("flatbuffers")
+    dir_good = tmp_path / "good"
+    dir_bad = tmp_path / "bad"
+    dir_bad.mkdir()
+
+    # 1. Export valid file into dir_good; check XProf function naming uses program name (not '_fn')
+    c_write = AOTDiskCache(write_dir=dir_good, log=lambda *_: None)
+    fn_good = c_write.jit(lambda x: x + 3, "my_named_prog")
+    np.testing.assert_array_equal(np.asarray(fn_good(jnp.arange(4, dtype=jnp.int32))), [3, 4, 5, 6])
+    assert fn_good.origin == "exported"
+    exported_files = list(dir_good.glob(f"*{aot.EXT}"))
+    assert len(exported_files) == 1
+    fname = exported_files[0].name
+
+    # 2. Corrupt file in dir_bad[0] falls through cleanly to valid file in dir_good[1]
+    (dir_bad / fname).write_bytes(b"corrupted-not-flatbuffers")
+    c_multi = AOTDiskCache(write_dir=None, read_dirs=[dir_bad, dir_good], log=lambda *_: None)
+    fn_multi = c_multi.jit(lambda x: x + 3, "my_named_prog")
+    np.testing.assert_array_equal(np.asarray(fn_multi(jnp.arange(4, dtype=jnp.int32))), [3, 4, 5, 6])
+    assert fn_multi.origin == "loaded"
+    assert c_multi.stats["loaded"] == 1
+
+    # 3. Single string read_dirs="/path" MUST NOT split into individual characters!
+    c_str = AOTDiskCache(write_dir=None, read_dirs=str(dir_good), log=lambda *_: None)
+    assert c_str.read_dirs == (str(dir_good),)
+    fn_str = c_str.jit(lambda x: x + 3, "my_named_prog")
+    np.testing.assert_array_equal(np.asarray(fn_str(jnp.arange(4, dtype=jnp.int32))), [3, 4, 5, 6])
+    assert fn_str.origin == "loaded"
+
+    # 4. Read-only miss falls back to plain jax.jit ("traced")
+    c_ro_miss = AOTDiskCache(write_dir=None, read_dirs=[dir_bad], log=lambda *_: None)
+    fn_miss = c_ro_miss.jit(lambda x: x + 9, "missing_prog")
+    np.testing.assert_array_equal(np.asarray(fn_miss(jnp.arange(3, dtype=jnp.int32))), [9, 10, 11])
+    assert fn_miss.origin == "traced"
+
+    # 5. Export failure cleans up temp file and falls back to plain jax.jit
+    from jax import export as jex
+
+    dir_fail = tmp_path / "fail"
+    c_fail = AOTDiskCache(write_dir=dir_fail, log=lambda *_: None)
+    orig_export = jex.export
+
+    def _boom_export(*_a, **_kw):
+        raise RuntimeError("simulated export failure")
+
+    monkeypatch.setattr(jex, "export", _boom_export)
+    try:
+        fn_fb = c_fail.jit(lambda x: x * 5, "boom_prog")
+        np.testing.assert_array_equal(np.asarray(fn_fb(jnp.array([1, 2], dtype=jnp.int32))), [5, 10])
+        assert fn_fb.origin == "traced"
+        assert c_fail.stats["failed"] == 1
+        assert list(dir_fail.glob("*.tmp")) == []
+    finally:
+        monkeypatch.setattr(jex, "export", orig_export)
+
+    # 6. context=None STILL incorporates uppercase module flags into hash
+    import engine.pallas_gdn as pg
+
+    dir_flags = tmp_path / "flags"
+    c_fl = AOTDiskCache(write_dir=dir_flags, context=None, log=lambda *_: None)
+    monkeypatch.setattr(pg, "AOT_FLAG_TEST", "v1", raising=False)
+    f1 = c_fl.jit(lambda x: x + 1, "flag_prog")
+    _ = f1(jnp.array([1], dtype=jnp.int32))
+    monkeypatch.setattr(pg, "AOT_FLAG_TEST", "v2", raising=False)
+    f2 = c_fl.jit(lambda x: x + 1, "flag_prog")
+    _ = f2(jnp.array([1], dtype=jnp.int32))
+    assert c_fl.stats["exported"] == 2 and c_fl.stats["loaded"] == 0
+
+    # 7. Missing flatbuffers degrades cleanly to inactive and clears _programs
+    orig_import = __import__
+
+    def _block_flatbuffers(name, *args, **kwargs):
+        if name == "flatbuffers":
+            raise ImportError("blocked for test")
+        return orig_import(name, *args, **kwargs)
+
+    c_fb = AOTDiskCache(write_dir=dir_good, log=lambda *_: None)
+    _ = c_fb.jit(lambda x: x, "before_block")
+    assert len(c_fb._programs) == 1
+    monkeypatch.setattr("builtins.__import__", _block_flatbuffers)
+    c_fb.configure(write_dir=dir_good)
+    assert not c_fb.active
+    assert len(c_fb._programs) == 0
+
+
+def test_strip_prompt_noise_linear_time_no_redos() -> None:
+    """Verify SEC-001 fix: O(N) stripping immune to polynomial ReDoS on 40k+ spaces."""
+    adversarial = (" " * 40_000) + "<total_tokens>unclosed_tag_without_end"
+    t0 = time.perf_counter()
+    out = strip_prompt_noise(adversarial)
+    dt = time.perf_counter() - t0
+    assert out == adversarial
+    assert dt < 0.05, f"strip_prompt_noise took {dt:.3f}s (possible ReDoS regression)"
+
+    # Exact parity on valid adjacent whitespace & multiple tags
+    s = "hello   <total_tokens>10 / 200</total_tokens>  \n  world<total_tokens>20</total_tokens>!"
+    assert strip_prompt_noise(s) == "helloworld!"
+
+
+def test_snapstore_pinned_protection_precheck_and_has_mtp_false() -> None:
+    """Verify SnapStore O(1) oversized pre-check, pinned/protected_key safety, and has_mtp=False."""
+    _require_8_devices()
+    mesh = make_mesh(shape=(4, 2))
+    cfg = _mini_tp8_cfg(weight_dtype="bf16", kv_dtype="int8", num_nextn_predict_layers=0, snap_chunk=32, max_len=128)
+    params, specs = init_random_params(cfg, seed=113, mesh=mesh, has_mtp=False)
+    eng = Qwen38Engine(cfg, params, specs, mesh, n_cand_target=128, topk_chunk_size=128)
+    assert not eng.has_mtp
+
+    c_src = eng.alloc_cache()
+    c_rst = None
+    try:
+        p = np.arange(1, 36, dtype=np.int32)
+        _ = eng.prefill_piece(c_src, p[:32], pos=0, valid_len=32)
+        b32 = np.zeros((32,), dtype=np.int32)
+        b32[:3] = p[32:]
+        _ = eng.prefill_piece(c_src, b32, pos=32, valid_len=3)
+
+        # 1. O(1) oversized pre-check skips TPU snapshot_chunk completely!
+        snap_calls = 0
+        orig_snap = eng.snapshot_chunk
+
+        def _spy_snap(cache, idx):
+            nonlocal snap_calls
+            snap_calls += 1
+            return orig_snap(cache, idx)
+
+        eng.snapshot_chunk = _spy_snap  # type: ignore[method-assign]
+        tiny_store = SnapStore(eng, max_bytes=16, log=lambda *_: None)
+        assert tiny_store.park(p.tolist(), c_src, pos=35) is None
+        assert snap_calls == 0
+        eng.snapshot_chunk = orig_snap  # type: ignore[method-assign]
+
+        # 2. has_mtp=False park + restore + bit-exact continuation
+        est_1chunk = SnapStore(eng, max_bytes=10_000_000).estimate_entry_bytes(10)
+        store = SnapStore(eng, max_bytes=int(est_1chunk * 2.1), log=lambda *_: None)
+        e_nm = store.park(p[:10].tolist(), c_src, pos=10, pinned=False)
+        assert e_nm is not None and e_nm.h_carry is None
+        # Upgrade pinned=False -> True on re-park
+        e_up = store.park(p[:10].tolist(), c_src, pos=10, pinned=True)
+        assert e_up is e_nm and e_nm.pinned
+
+        # 3. Unpinned insertion NEVER evicts pinned entries when budget is full (P1-3)
+        e_pin2 = store.park([5] * 10, c_src, pos=10, pinned=True)
+        assert e_pin2 is not None
+        e_unpinned_denied = store.park([9] * 10, c_src, pos=10, pinned=False)
+        assert e_unpinned_denied is None
+        assert e_nm.ids in store.entries and e_pin2.ids in store.entries
+
+        # 4. protected_key prevents self-eviction of unpinned entry (P0-3 / CAL-001)
+        store_prot = SnapStore(eng, max_bytes=int(est_1chunk * 1.5), log=lambda *_: None)
+        e_keep = store_prot.park([11] * 10, c_src, pos=10, pinned=False)
+        assert e_keep is not None
+        e_blocked = store_prot.park([22] * 10, c_src, pos=10, pinned=False, protected_key=e_keep.ids)
+        assert e_blocked is None
+        assert e_keep.ids in store_prot.entries
+
+        # 5. has_mtp=False restore produces bit-exact logits
+        c_rst = store.restore(e_nm)
+        assert c_rst["mtp_kv"] is None and c_rst["h_carry"] is None
+        z_src = eng.prefill_piece(c_src, np.array([15] + [0] * 15, dtype=np.int32), pos=10, valid_len=1)
+        z_rst = eng.prefill_piece(c_rst, np.array([15] + [0] * 15, dtype=np.int32), pos=10, valid_len=1)
+        np.testing.assert_array_equal(np.asarray(z_src), np.asarray(z_rst))
+    finally:
+        delete_cache(c_src)
+        if c_rst is not None:
+            delete_cache(c_rst)
+
+
+def test_mtp_policy_hysteresis_hold_stay_probe_and_hbm_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Scheduler._use_mtp_for_batch (hold/stay/probe/reset) and P0-2 HBM warmup batch capping."""
+    _require_8_devices()
+    mesh = make_mesh(shape=(4, 2))
+    cfg = _mini_tp8_cfg(weight_dtype="bf16", kv_dtype="bf16")
+    params, specs = init_random_params(cfg, seed=121, mesh=mesh, has_mtp=True)
+    eng = Qwen38Engine(cfg, params, specs, mesh, n_cand_target=128, n_cand_draft=32, topk_chunk_size=128)
+
+    # Break-even at 2.0 tok/step (mtp=20ms, plain=10ms); stay=0.9 -> drops below 1.8
+    pol = MtpPolicy(costs={1: (20.0, 10.0), 2: (20.0, 10.0)}, prior=2.5, alpha=1.0, hold=2, stay=0.9, probe=2)
+    sched = Scheduler(eng, stop_ids=(0,), max_streams=2, spec=pol, prefill_buckets=(16, 32), snap_host_gb=0.0)
+
+    s1 = _Stream(Request([1, 2, 3], max_new=30), {}, pos=3, fed=[1, 2, 3], tok=4, max_new=30)
+    # 1. Enters MTP (prior 2.5 > 2.0), sets hold=2
+    assert sched._use_mtp_for_batch([s1])
+    sched._mtp_batch = {"streams": [s1], "drafts": None, "cand": None, "q": None}
+    # Drop EMA to 1.0 (< 1.8 stay): MUST stay in MTP for `hold=2` steps!
+    pol.update_stream(s1, 1)
+    assert sched._use_mtp_for_batch([s1])  # hold 2 -> 1 (>= 0)
+    assert sched._use_mtp_for_batch([s1])  # hold 1 -> 0 (>= 0)
+    # Next step: hold 0 -> -1 and 1.0 < 1.8 -> drops to plain!
+    assert not sched._use_mtp_for_batch([s1])
+    sched._mtp_batch = None
+    assert sched._mtp_skip == 1
+    assert not sched._use_mtp_for_batch([s1])  # skip 1 -> 2
+    assert sched._mtp_skip == 2
+    # Now skip >= probe(2) -> probes MTP once!
+    assert sched._use_mtp_for_batch([s1])
+
+    # 2. P0-2 HBM batch capping simulation for 27B production footprints on v5e-8 (16.9 GB)
+    from engine.scheduler import _cap_batch_sizes_for_hbm
+
+    class _FakeEng:
+        def __init__(self, kv_dtype: str, weight_dtype: str):
+            self.cfg = Cfg(kv_dtype=kv_dtype, weight_dtype=weight_dtype)
+            self.mesh = mesh
+            self.has_mtp = True
+            self.act_dtype = jnp.bfloat16
+
+    # bf16 weights (6.88 GB) -> ~10.0 GB free, 1 set = 4.58 GB + 1.50 GB margin -> max_fit = 1!
+    monkeypatch.setattr("engine.scheduler.free_gb_chip0", lambda _d0: 10.0)
+    assert _cap_batch_sizes_for_hbm(_FakeEng("bf16", "bf16"), [1, 2, 3, 4], hbm_margin_gb=1.50) == [1]
+    # W8A16 weights (3.82 GB) -> ~13.0 GB free, bf16 KV (4.58 GB) -> (13.0 - 1.5)/4.58 = 2 -> [1, 2]!
+    monkeypatch.setattr("engine.scheduler.free_gb_chip0", lambda _d0: 13.0)
+    assert _cap_batch_sizes_for_hbm(_FakeEng("bf16", "w8a16"), [1, 2, 3, 4], hbm_margin_gb=1.50) == [1, 2]
+    # W8A16 + int8 KV (2.34 GB) -> (13.0 - 1.5)/2.34 = 4 -> [1, 2, 3, 4]!
+    assert _cap_batch_sizes_for_hbm(_FakeEng("int8", "w8a16"), [1, 2, 3, 4], hbm_margin_gb=1.50) == [1, 2, 3, 4]
+
+
+def test_scheduler_hardening_validation_deadlock_self_eviction_budget_and_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SEC-002/004, P0-1/3/4/5, CAL-001/003, and error recovery on TP=8 Scheduler."""
+    _require_8_devices()
+    mesh = make_mesh(shape=(4, 2))
+    cfg = _mini_tp8_cfg(weight_dtype="bf16", kv_dtype="int8", snap_chunk=32, max_len=128)
+    params, specs = init_random_params(cfg, seed=131, mesh=mesh, has_mtp=True)
+    eng = Qwen38Engine(cfg, params, specs, mesh, n_cand_target=128, n_cand_draft=32, topk_chunk_size=128)
+
+    # 1. max_queue=0 rejected upfront (SEC-004)
+    with pytest.raises(ValueError, match="max_queue"):
+        Scheduler(eng, max_queue=0)
+
+    # 2. Request validation in submit() + re-entrant on_done does NOT deadlock (SEC-002 / SEC-004)
+    reentrant_called = threading.Event()
+    sched = Scheduler(
+        eng,
+        stop_ids=(0,),
+        max_streams=1,
+        max_sets=1,
+        max_queue=1,
+        prefill_buckets=(16, 32),
+        snap_host_gb=0.0,
+        log=lambda *_: None,
+    )
+    sched.start()
+    try:
+        bad_reqs = [
+            Request([], max_new=2),
+            Request([1, 2], max_new=0),
+            Request([1] * 127, max_new=2),
+            Request([1, 2], max_new=2, temperature=float("nan")),
+            Request([1, 2], max_new=2, top_p=1.5),
+            Request([1, 2], max_new=2, top_p=-0.1),
+            Request([1, 2], max_new=2, top_k=-1),
+            Request([1, cfg.vocab_size], max_new=2),
+        ]
+        for br in bad_reqs:
+            sched.submit(br)
+            assert br.done.is_set() and isinstance(br.error, ValueError)
+
+        with pytest.raises(ValueError, match="budget"):
+            Request([1, 2], max_new=2, budget=(1, 2))  # type: ignore[arg-type]
+
+        # Re-entrant on_done calling sched.submit() during QueueFullError must NOT deadlock!
+        assert sched.pause(timeout=10.0)
+        q_hold = sched.submit(Request([1, 2, 3], max_new=2, temperature=0.0, top_p=1.0, top_k=0))
+        nested_res: list[Request] = []
+
+        def _reentrant_on_done() -> None:
+            # Calls submit() which acquires self.cond — would deadlock if _fail ran inside self.cond!
+            nested_res.append(sched.submit(Request([1, 2], max_new=2, temperature=0.0, top_p=1.0, top_k=0)))
+            reentrant_called.set()
+
+        q_full = sched.submit(
+            Request([1, 2, 3], max_new=2, temperature=0.0, top_p=1.0, top_k=0, on_done=_reentrant_on_done)
+        )
+        assert reentrant_called.is_set()
+        assert isinstance(q_full.error, QueueFullError)
+        assert len(nested_res) == 1 and isinstance(nested_res[0].error, QueueFullError)
+        q_hold.cancel()
+        sched.resume()
+        assert q_hold.done.wait(timeout=10.0)
+
+        # 3. P0-5 / CAL-003: budget whose forced_ids OMITS think_end_id triggers STRICTLY ONCE (no infinite loop!)
+        r_once = sched.submit(
+            Request([5, 6, 7, 8], max_new=8, temperature=0.0, top_p=1.0, top_k=0, budget=(2, 255, [253, 254]))
+        )
+        assert r_once.done.wait(timeout=30.0)
+        assert r_once.error is None
+        assert r_once.out[2:4] == [253, 254]
+        assert r_once.out[4:6] != [253, 254]  # Did NOT loop!
+
+        # 4. Survival after _admit error and _safe_step error + on_token error isolation (TST-001)
+        orig_prefill = eng.prefill_piece
+        fail_once = [True]
+
+        def _boom_admit(*a, **kw):
+            if fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("injected admit failure")
+            return orig_prefill(*a, **kw)
+
+        eng.prefill_piece = _boom_admit  # type: ignore[method-assign]
+        try:
+            r_bad_admit = sched.submit(Request([9, 10, 11], max_new=3, temperature=0.0, top_p=1.0, top_k=0))
+            assert r_bad_admit.done.wait(timeout=30.0)
+            assert isinstance(r_bad_admit.error, RuntimeError) and r_bad_admit.stop_reason == "error"
+        finally:
+            eng.prefill_piece = orig_prefill  # type: ignore[method-assign]
+
+        # Scheduler MUST still be alive and serve a healthy request!
+        r_healthy = sched.submit(Request([9, 10, 11], max_new=3, temperature=0.0, top_p=1.0, top_k=0))
+        assert r_healthy.done.wait(timeout=30.0)
+        assert r_healthy.error is None and len(r_healthy.out) == 3
+
+        # on_token exception cancels cleanly without crashing Scheduler
+        r_tok_err = sched.submit(
+            Request(
+                [9, 10, 11],
+                max_new=5,
+                temperature=0.0,
+                top_p=1.0,
+                top_k=0,
+                on_token=lambda _t: (_ for _ in ()).throw(RuntimeError("client closed")),
+            )
+        )
+        assert r_tok_err.done.wait(timeout=30.0)
+        assert r_tok_err.stop_reason == "cancelled"
+    finally:
+        sched.stop()
+
+    # Post-stop submit fails cleanly outside lock
+    r_after = sched.submit(Request([1, 2], max_new=2))
+    assert r_after.done.is_set() and r_after.stop_reason == "error"
+
+    # 5. CAL-001 / P0-3 + P0-1: tight SnapStore protects matched snap during _make_room AND submit() is non-blocking during park()
+    est_1 = SnapStore(eng, max_bytes=10_000_000).estimate_entry_bytes(10)
+    tight_snaps = SnapStore(eng, max_bytes=int(est_1 * 1.5), log=lambda *_: None)
+    sched_tight = Scheduler(
+        eng,
+        stop_ids=(0,),
+        max_streams=1,
+        max_sets=1,
+        max_queue=4,
+        prefill_buckets=(16, 32),
+        snaps=tight_snaps,
+        snap_min=8,
+        log=lambda *_: None,
+    )
+    sched_tight.start()
+    try:
+        # Turn A parked when Turn B enters live
+        pa = list(range(10, 22))
+        pb = list(range(50, 62))
+        ra = sched_tight.submit(Request(pa, max_new=2, temperature=0.0, top_p=1.0, top_k=0))
+        assert ra.done.wait(timeout=30.0)
+        rb = sched_tight.submit(Request(pb, max_new=2, temperature=0.0, top_p=1.0, top_k=0))
+        assert rb.done.wait(timeout=30.0)
+        # Now pa+ra[:-1] is parked in tight_snaps (size 1 chunk) and pb+rb[:-1] is in live!
+        assert len(tight_snaps.entries) == 1
+
+        # Verify submit() does NOT block while snaps.park() executes (P0-1 / REN-001)
+        in_park = threading.Event()
+        release_park = threading.Event()
+        orig_park = tight_snaps.park
+
+        def _slow_park(*a, **kw):
+            in_park.set()
+            release_park.wait(timeout=10.0)
+            return orig_park(*a, **kw)
+
+        monkeypatch.setattr(tight_snaps, "park", _slow_park)
+        # Turn A2 matches parked Turn A (length 13), forcing _make_room() to park live Turn B!
+        # Previously this caused KeyError / self-eviction of Turn A (CAL-001 / P0-3) AND held self.cond!
+        pa2 = pa + ra.out + [90, 91]
+        ra2 = sched_tight.submit(Request(pa2, max_new=2, temperature=0.0, top_p=1.0, top_k=0))
+        assert in_park.wait(timeout=15.0)
+        # While engine thread is blocked inside snaps.park(), submit() MUST return immediately (not blocked on self.cond)!
+        t_sub = time.perf_counter()
+        r_concurrent = sched_tight.submit(Request([3, 4, 5], max_new=1, temperature=0.0, top_p=1.0, top_k=0))
+        assert (time.perf_counter() - t_sub) < 0.2
+        r_concurrent.cancel()
+        release_park.set()
+
+        assert ra2.done.wait(timeout=30.0)
+        assert ra2.error is None
+        assert ra2.reused == len(pa) + len(ra.out) - 1
+    finally:
+        sched_tight.stop()
+

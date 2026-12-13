@@ -659,6 +659,22 @@ class Qwen38Engine:
         self._jit: JitWrapper = _default_jit if jit_wrapper is None else jit_wrapper
         self._programs: dict[tuple[Any, ...], Callable[..., Any]] = {}
 
+    def aot_context(self) -> dict[str, Any]:
+        """Return canonical compile-time configuration dictionary closed over by AOT programs."""
+        return {
+            "class": type(self).__name__,
+            "cfg": self.cfg,
+            "loc": self.loc,
+            "has_mtp": bool(self.has_mtp),
+            "n_cand_target": int(self.n_cand_target),
+            "n_cand_draft": int(self.n_cand_draft),
+            "topk_chunk_size": int(self.topk_chunk_size),
+            "interpret": bool(self.interpret),
+            "act_dtype": jnp.dtype(self.act_dtype),
+            "mesh_shape": dict(self.mesh.shape),
+            "mesh_axes": tuple(self.mesh.axis_names),
+        }
+
     def _get_alloc_progs(
         self,
     ) -> tuple[Callable[[], dict[str, jax.Array]], Callable[[], dict[str, jax.Array]], Callable[[], jax.Array]]:
@@ -1297,6 +1313,8 @@ class Qwen38Engine:
         tokens: Sequence[int] | np.ndarray,
         positions: Sequence[int] | np.ndarray,
         sampler: DeviceSampler,
+        *,
+        on_dispatched: Callable[[], None] | None = None,
     ) -> np.ndarray:
         """Run one batched plain decode step `[B, 1]` with automatic MTP KV/h_carry sync.
 
@@ -1357,6 +1375,8 @@ class Qwen38Engine:
             )
 
         sampler.advance(next_key)
+        if on_dispatched is not None:
+            on_dispatched()
         return np.asarray(next_toks, dtype=np.int32)
 
     def mtp_start_rows(
@@ -1422,6 +1442,7 @@ class Qwen38Engine:
         sampler: DeviceSampler,
         *,
         stop_ids: Sequence[int] = (),
+        on_dispatched: Callable[[], None] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, jax.Array, jax.Array, jax.Array]:
         """Run one complete 3-phase MTP speculative cycle for B heterogeneous sequences.
 
@@ -1501,6 +1522,8 @@ class Qwen38Engine:
             caches_list[row]["h_carry"] = new_hcs[row]
 
         sampler.advance(next_key)
+        if on_dispatched is not None:
+            on_dispatched()
         a_np, bonus_np = jax.device_get((a, bonus))
         return np.asarray(a_np, dtype=np.int32), np.asarray(bonus_np, dtype=np.int32), next_drafts, next_cand, next_q
 
@@ -1557,31 +1580,46 @@ class Qwen38Engine:
         with_mtp: bool = True,
         with_snapstore: bool = True,
     ) -> None:
-        """Pre-compile all required AOT/JIT programs safely (uses pos=[1]*B for decode_rows!)."""
-        max_b = max(batch_sizes, default=1)
-        caches = [self.alloc_cache() for _ in range(max_b)]
+        """Pre-compile AOT/JIT programs safely with lazy cache allocation (uses pos=[1]*B for decode_rows!)."""
+        sorted_sizes = sorted({int(b) for b in batch_sizes if int(b) >= 1})
+        need_any = bool(prefill_buckets or with_snapstore or sorted_sizes)
+        if not need_any:
+            return
+        # Allocate only 1 cache during peak-memory prefill & SnapStore warmup, then grow lazily per B.
+        caches: list[dict[str, Any]] = [self.alloc_cache()]
         sampler = DeviceSampler(temperature=0.0, top_p=1.0, top_k=0, seed=0)
         try:
             for t_len in prefill_buckets:
                 toks = np.zeros((t_len,), dtype=np.int32)
                 logits_last = self.prefill_piece(caches[0], toks, pos=0, valid_len=min(t_len, 2))
-                _ = self.sample_first_token(logits_last, sampler)
+                try:
+                    _ = self.sample_first_token(logits_last, sampler)
+                finally:
+                    delete_cache(logits_last)
 
             if with_snapstore:
                 sl = self.snapshot_chunk(caches[0], 0)
-                self.restore_chunk(caches[0], sl, 0)
-                jax.block_until_ready(caches[0]["kv"])
-                delete_cache(sl)
-                del sl
+                try:
+                    self.restore_chunk(caches[0], sl, 0)
+                    jax.block_until_ready(caches[0]["kv"])
+                finally:
+                    delete_cache(sl)
+                    del sl
 
-            for bsz in batch_sizes:
+            for bsz in sorted_sizes:
+                while len(caches) < bsz:
+                    caches.append(self.alloc_cache())
                 sub = caches[:bsz]
                 # CRITICAL (Spec §4.4.3): decode_rows warmup MUST use pos=[1]*B (never [0]*B) for MTP sync!
                 _ = self.decode_rows(sub, [0] * bsz, [1] * bsz, sampler)
                 if self.has_mtp and with_mtp:
                     dr, ca, q_p = self.mtp_start_rows(sub, [0] * bsz, [1] * bsz, sampler)
-                    _, _, nd, _, _ = self.mtp_step_rows(sub, [0] * bsz, dr, ca, q_p, [1] * bsz, sampler)
-                    jax.block_until_ready(nd)
+                    nd = nc = nq = None
+                    try:
+                        _, _, nd, nc, nq = self.mtp_step_rows(sub, [0] * bsz, dr, ca, q_p, [1] * bsz, sampler)
+                        jax.block_until_ready(nd)
+                    finally:
+                        delete_cache((dr, ca, q_p, nd, nc, nq))
         finally:
             for c in caches:
                 delete_cache(c)
