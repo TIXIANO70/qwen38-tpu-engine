@@ -153,8 +153,11 @@ def _make_alloc_programs(
     """Build 3 reusable shard_map cache allocation programs (alloc_kv, alloc_gdn, alloc_h_carry)."""
     kv_sp = kv_layer_spec(cfg)
     gdn_sp = gdn_layer_spec()
+    # Replicated scalar anchor carries `mesh` (N devices) through jax.export / Exported.call
+    # so 0-input shard_map allocations lower for `mesh.size` devices instead of 1 device.
+    anchor = jax.device_put(np.int32(0), NamedSharding(mesh, _R))
 
-    def _kv_local() -> dict[str, jax.Array]:
+    def _kv_local(_anchor: jax.Array) -> dict[str, jax.Array]:
         if loc.kv_dtype == "int8":
             return {
                 "kv": jnp.zeros((loc.h_kv_local, loc.max_len, loc.head_dim // 2), dtype=jnp.int32),
@@ -166,31 +169,35 @@ def _make_alloc_programs(
             "v": jnp.zeros((loc.h_kv_local, loc.max_len, loc.head_dim), dtype=dtype),
         }
 
-    def _gdn_local() -> dict[str, jax.Array]:
+    def _gdn_local(_anchor: jax.Array) -> dict[str, jax.Array]:
         return {
             "conv": jnp.zeros((loc.conv_k - 1, loc.c_qkv_local), dtype=dtype),
             "rec": jnp.zeros((loc.h_v_local, loc.hd_gdn, loc.hd_gdn), dtype=jnp.float32),
         }
 
-    def _hc_local() -> jax.Array:
+    def _hc_local(_anchor: jax.Array) -> jax.Array:
         return jnp.zeros((1, loc.hidden_size), dtype=dtype)
 
-    alloc_kv = jit_fn(
-        lambda: jax.shard_map(_kv_local, mesh=mesh, in_specs=(), out_specs=kv_sp, check_vma=False)(),
+    alloc_kv_raw = jit_fn(
+        lambda a: jax.shard_map(_kv_local, mesh=mesh, in_specs=(_R,), out_specs=kv_sp, check_vma=False)(a),
         "alloc_kv",
         (),
     )
-    alloc_gdn = jit_fn(
-        lambda: jax.shard_map(_gdn_local, mesh=mesh, in_specs=(), out_specs=gdn_sp, check_vma=False)(),
+    alloc_gdn_raw = jit_fn(
+        lambda a: jax.shard_map(_gdn_local, mesh=mesh, in_specs=(_R,), out_specs=gdn_sp, check_vma=False)(a),
         "alloc_gdn",
         (),
     )
-    alloc_hc = jit_fn(
-        lambda: jax.shard_map(_hc_local, mesh=mesh, in_specs=(), out_specs=_R, check_vma=False)(),
+    alloc_hc_raw = jit_fn(
+        lambda a: jax.shard_map(_hc_local, mesh=mesh, in_specs=(_R,), out_specs=_R, check_vma=False)(a),
         "alloc_h_carry",
         (),
     )
-    return alloc_kv, alloc_gdn, alloc_hc
+    return (
+        lambda: alloc_kv_raw(anchor),
+        lambda: alloc_gdn_raw(anchor),
+        lambda: alloc_hc_raw(anchor),
+    )
 
 
 _ALLOC_PROG_CACHE: dict[tuple[Any, ...], tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]] = {}
