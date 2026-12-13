@@ -16,7 +16,7 @@ dependencies = [
     "ml_dtypes>=0.5,<1",
     "flatbuffers>=24.0,<28",
     "tokenizers>=0.21,<1",
-    "jinja2>=3.1,<4",
+    "jinja2>=3.1.6,<4",
 ]
 
 [project.optional-dependencies]
@@ -27,10 +27,10 @@ tpu = [
 
 [dependency-groups]
 dev = [
-    "pytest>=8.0",
+    "pytest>=8.0,<10",
 ]
 parity = [
-    "torch>=2.6.0",
+    "torch>=2.6.0,<3",
     "transformers>=5.16.1,<6",
 ]
 

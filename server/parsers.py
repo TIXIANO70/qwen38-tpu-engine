@@ -1,18 +1,22 @@
 """Sandboxed Qwen3.8 chat-template renderer, incremental TokenStream, StopFilter, and O(N) qwen3_coder XML parser.
 
-Pure-runtime module (zero PyTorch, zero transformers) designed for Kaggle TPU v5e-8:
+Pure-runtime module (zero PyTorch, zero transformers, zero JAX) designed for Kaggle TPU v5e-8:
 - Uses `jinja2.sandbox.ImmutableSandboxedEnvironment` with a no-op `_GenerationExtension`
   supporting `{%- generation %}...{%- endgeneration %}` from `Qwen/Qwen3.8-27B/chat_template.jinja`,
   exact HuggingFace `_tojson` semantics, `raise_exception`, and `strftime_now`.
-- Resolves `(enable_thinking: bool, reasoning_effort: str)` strictly in Python onto Qwen3.8's
-  domain `("xhigh", "medium", "low")` — never passes `None` into Jinja templates.
-- Preserves canonical ByteLevel BPE merges (e.g. `\n\n`) on forced `tool_choice` prefixes by
+- Enforces strict JSON parsing (rejecting NaN/Infinity and deep nesting > `MAX_JSON_DEPTH`).
+- Resolves `(enable_thinking: bool, reasoning_effort: str, think_budget: int | None)` strictly in
+  Python onto Qwen3.8's domain `("xhigh", "medium", "low")` — supporting Anthropic `output_config.effort`,
+  `"max"` tier, and top-level `enable_thinking`, and never passing `None` into Jinja templates.
+- Preserves canonical ByteLevel BPE merges (e.g. `\\n\\n`) on forced `tool_choice` prefixes by
   splitting at the last `<|im_start|>assistant` boundary without re-tokenizing long histories.
 - Decodes incrementally with `skip_special_tokens=False`, explicit EOS `stop_ids` filtering,
+  Turn-2 exact-prefix-cache structural newline normalization around `</think>`/`</tool_call>`,
   and a CJK-safe bounded UTF-8 buffer (max 4 consecutive stalled tokens, immune to literal U+FFFD).
 - Parses parallel `qwen3_coder` XML `<tool_call>` blocks via a strictly O(N) cursor scanner
-  (ReDoS-free, handles embedded `</parameter>` and `</function>` inside code, preserves Python
-  indentation by trimming at most 1 leading and 1 trailing `\n`, and applies union-safe JSON coercion).
+  (ReDoS-free, handles embedded `</parameter>`, `</function>`, and `</tool_call>` inside code,
+  preserves Python indentation, and applies union-safe JSON coercion that never strips quotes
+  from nullable/union string schemas).
 """
 
 from __future__ import annotations
@@ -31,17 +35,29 @@ import jinja2.nodes
 import jinja2.parser
 import jinja2.sandbox
 
-from engine.scheduler import strip_prompt_noise
+from engine.config import strip_prompt_noise
 
 VALID_REASONING_EFFORTS: tuple[str, ...] = ("xhigh", "medium", "low")
 DEFAULT_REASONING_EFFORT: str = "xhigh"
 MAX_STOP_SEQUENCES: int = 16
 MAX_STOP_SEQUENCE_LEN: int = 256
 MAX_UTF8_BUFFER_TOKENS: int = 4
+MAX_JSON_DEPTH: int = 64
+_MAX_SCHEMA_DEPTH: int = 32
+_MAX_SCHEMA_NODES: int = 1024
+
+_EFFORT_MAP: dict[str, str] = {
+    "xhigh": "xhigh",
+    "high": "xhigh",
+    "max": "xhigh",
+    "medium": "medium",
+    "low": "low",
+    "minimal": "low",
+}
 
 # Text-only v1 (Spec §1.3): reject multimodal content blocks cleanly with HTTP 400.
 _MULTIMODAL_BLOCK_TYPES: frozenset[str] = frozenset(
-    {"image", "image_url", "video", "video_url", "input_image", "input_audio", "audio", "document"}
+    {"image", "image_url", "video", "video_url", "input_image", "input_audio", "audio", "document", "file"}
 )
 
 
@@ -49,19 +65,43 @@ def _reject_non_finite_constant(token: str) -> NoReturn:
     raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
 
 
-def strict_json_loads(raw: str) -> Any:
-    """Parse JSON strictly rejecting NaN / Infinity / -Infinity constants."""
-    return json.loads(raw, parse_constant=_reject_non_finite_constant)
+def _check_json_depth(obj: Any, max_depth: int) -> None:
+    """Iteratively validate container nesting depth to block RecursionError & tojson RAM amplification."""
+    if not isinstance(obj, (dict, list)):
+        return
+    stack: list[tuple[Any, int]] = [(obj, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds maximum allowed ({max_depth})")
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        else:
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+
+
+def strict_json_loads(raw: str, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
+    """Parse JSON strictly rejecting NaN/Infinity constants and nesting deeper than `max_depth`."""
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_non_finite_constant)
+    except RecursionError as e:
+        raise ValueError(f"JSON nesting depth exceeds maximum allowed ({max_depth})") from e
+    _check_json_depth(parsed, max_depth)
+    return parsed
 
 
 def _tojson(
     v: Any,
-    ensure_ascii: bool = False,
     indent: int | None = None,
+    ensure_ascii: bool = False,
     separators: tuple[str, str] | None = None,
     sort_keys: bool = False,
 ) -> str:
-    """HuggingFace-compatible `tojson` Jinja filter (no HTML escaping, supports `indent` & `separators`)."""
+    """HuggingFace-compatible `tojson` Jinja filter (no HTML escaping, positional `indent` matching Jinja2)."""
     return json.dumps(
         v,
         ensure_ascii=ensure_ascii,
@@ -137,6 +177,14 @@ class TokenizerAdapter:
             val = self._tok.token_to_id(token)
             return None if val is None else int(val)
         return None
+
+
+def _extract_token_str(raw: Any, default: str) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, Mapping) and isinstance(raw.get("content"), str):
+        return raw["content"]
+    return default
 
 
 def load_chat_template_source(model_dir_or_template: str | Path) -> str:
@@ -223,10 +271,8 @@ class ChatTemplateRenderer:
         tc_path = Path(model_dir) / "tokenizer_config.json"
         if tc_path.is_file():
             tc = json.loads(tc_path.read_text(encoding="utf-8"))
-            if isinstance(tc.get("bos_token"), str):
-                bos_token = tc["bos_token"]
-            if isinstance(tc.get("eos_token"), str):
-                eos_token = tc["eos_token"]
+            bos_token = _extract_token_str(tc.get("bos_token"), "")
+            eos_token = _extract_token_str(tc.get("eos_token"), "<|im_end|>")
         return cls(
             src,
             bos_token=bos_token,
@@ -260,7 +306,7 @@ class ChatTemplateRenderer:
             return self._template.render(**kwargs)
         except jinja2.exceptions.SecurityError:
             raise
-        except jinja2.exceptions.TemplateError as e:
+        except (jinja2.exceptions.TemplateError, TypeError) as e:
             raise ValueError(f"Chat template rendering failed: {e}") from e
 
 
@@ -268,7 +314,7 @@ def detect_initial_mode(rendered_prompt: str) -> str:
     """Detect whether the rendered assistant prompt begins inside `<think>` (`'thinking'`) or `'text'`.
 
     Inspects only the trailing assistant turn after the last `<|im_start|>assistant` because
-    `enable_thinking=False` renders `<think>\n\n</think>\n\n` (which contains both tags).
+    `enable_thinking=False` renders `<think>\\n\\n</think>\\n\\n` (which contains both tags).
     """
     marker = "<|im_start|>assistant"
     cut = rendered_prompt.rfind(marker)
@@ -287,6 +333,88 @@ def _as_strict_int(val: Any, name: str) -> int:
     return int(val)
 
 
+def _optional_mapping(req: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    val = req.get(key)
+    if val is None:
+        return {}
+    if not isinstance(val, Mapping):
+        raise ValueError(f"{key} must be an object")
+    return val
+
+
+def _optional_bool(val: Any, name: str) -> bool | None:
+    if val is None:
+        return None
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return val
+
+
+def _resolve_enable_thinking(
+    req: Mapping[str, Any],
+    ctk: Mapping[str, Any],
+    th_type: Any,
+) -> bool:
+    ctk_flag = _optional_bool(ctk.get("enable_thinking"), "chat_template_kwargs.enable_thinking")
+    if ctk_flag is not None:
+        return ctk_flag
+    top_flag = _optional_bool(req.get("enable_thinking"), "enable_thinking")
+    if top_flag is not None:
+        return top_flag
+    return th_type != "disabled"
+
+
+def _resolve_effort_and_toggle(
+    raw_effort: Any,
+    th: Mapping[str, Any],
+    th_type: Any,
+    default_effort: str,
+) -> tuple[str, bool | None]:
+    if raw_effort is not None:
+        if not isinstance(raw_effort, str):
+            raise ValueError("reasoning_effort must be a string")
+        key = raw_effort.strip().lower()
+        if key == "none":
+            return default_effort, False
+        mapped = _EFFORT_MAP.get(key)
+        if mapped is None:
+            raise ValueError(
+                f"Unsupported reasoning_effort {raw_effort!r}; "
+                "expected one of 'xhigh', 'high', 'max', 'medium', 'low', 'none'"
+            )
+        return mapped, None
+
+    if th_type == "enabled" and th.get("budget_tokens") is not None:
+        bt = _as_strict_int(th.get("budget_tokens"), "thinking.budget_tokens")
+        if bt < 0:
+            raise ValueError(f"thinking.budget_tokens must be >= 0, got {bt}")
+        tier = "xhigh" if bt >= 8192 else ("medium" if bt >= 2048 else "low")
+        return tier, None
+    return default_effort, None
+
+
+def _resolve_think_budget(
+    req: Mapping[str, Any],
+    th: Mapping[str, Any],
+    th_type: Any,
+    reasoning: Mapping[str, Any],
+    default_budget: int | None,
+) -> int | None:
+    candidates: tuple[tuple[Any, str], ...] = (
+        (th.get("budget_tokens") if th_type == "enabled" else None, "thinking.budget_tokens"),
+        (req.get("thinking_budget"), "thinking_budget"),
+        (reasoning.get("max_tokens"), "reasoning.max_tokens"),
+        (default_budget, "default_budget"),
+    )
+    for raw_b, b_name in candidates:
+        if raw_b is not None:
+            b_int = _as_strict_int(raw_b, b_name)
+            if b_int < 0:
+                raise ValueError(f"{b_name} must be >= 0, got {b_int}")
+            return b_int if b_int > 0 else None
+    return None
+
+
 def resolve_thinking_controls(
     req: Mapping[str, Any],
     *,
@@ -294,89 +422,30 @@ def resolve_thinking_controls(
     default_budget: int | None = None,
 ) -> tuple[bool, str, int | None]:
     """Resolve `(enable_thinking, reasoning_effort, think_budget)` cleanly onto Qwen3.8's valid domain."""
-    ctk = req.get("chat_template_kwargs")
-    if ctk is None:
-        ctk = {}
-    elif not isinstance(ctk, Mapping):
-        raise ValueError("chat_template_kwargs must be an object")
-
-    th = req.get("thinking")
-    if th is None:
-        th = {}
-    elif not isinstance(th, Mapping):
-        raise ValueError("thinking must be an object")
-
-    reasoning = req.get("reasoning")
-    if reasoning is None:
-        reasoning = {}
-    elif not isinstance(reasoning, Mapping):
-        raise ValueError("reasoning must be an object")
+    ctk = _optional_mapping(req, "chat_template_kwargs")
+    th = _optional_mapping(req, "thinking")
+    reasoning = _optional_mapping(req, "reasoning")
+    output_config = _optional_mapping(req, "output_config")
 
     th_type = th.get("type")
     if th_type is not None and th_type not in ("enabled", "disabled", "adaptive"):
         raise ValueError(f"Unsupported thinking.type: {th_type!r}")
 
-    enable_thinking = True
-    if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
-        if not isinstance(ctk["enable_thinking"], bool):
-            raise ValueError("chat_template_kwargs.enable_thinking must be a boolean")
-        enable_thinking = ctk["enable_thinking"]
-    elif th_type == "disabled":
+    enable_thinking = _resolve_enable_thinking(req, ctk, th_type)
+    raw_effort = (
+        ctk.get("reasoning_effort")
+        if ctk.get("reasoning_effort") is not None
+        else req.get("reasoning_effort")
+        if req.get("reasoning_effort") is not None
+        else output_config.get("effort")
+        if output_config.get("effort") is not None
+        else reasoning.get("effort")
+    )
+    effort, effort_toggle = _resolve_effort_and_toggle(raw_effort, th, th_type, default_effort)
+    if effort_toggle is False:
         enable_thinking = False
 
-    raw_effort = ctk.get("reasoning_effort")
-    if raw_effort is None:
-        raw_effort = req.get("reasoning_effort")
-    if raw_effort is None:
-        raw_effort = reasoning.get("effort")
-
-    effort = default_effort
-    if raw_effort is not None:
-        if not isinstance(raw_effort, str):
-            raise ValueError("reasoning_effort must be a string")
-        key = raw_effort.strip().lower()
-        if key in ("xhigh", "high"):
-            effort = "xhigh"
-        elif key == "medium":
-            effort = "medium"
-        elif key in ("low", "minimal"):
-            effort = "low"
-        elif key == "none":
-            enable_thinking = False
-            effort = default_effort
-        else:
-            raise ValueError(
-                f"Unsupported reasoning_effort {raw_effort!r}; expected one of 'xhigh', 'high', 'medium', 'low', 'none'"
-            )
-    elif th_type == "enabled":
-        raw_bt = th.get("budget_tokens")
-        if raw_bt is not None:
-            bt = _as_strict_int(raw_bt, "thinking.budget_tokens")
-            if bt < 0:
-                raise ValueError(f"thinking.budget_tokens must be >= 0, got {bt}")
-            effort = "xhigh" if bt >= 8192 else ("medium" if bt >= 2048 else "low")
-
-    think_budget: int | None = None
-    if enable_thinking:
-        raw_b: Any = None
-        if th_type == "enabled" and th.get("budget_tokens") is not None:
-            raw_b = th.get("budget_tokens")
-            b_name = "thinking.budget_tokens"
-        elif req.get("thinking_budget") is not None:
-            raw_b = req.get("thinking_budget")
-            b_name = "thinking_budget"
-        elif reasoning.get("max_tokens") is not None:
-            raw_b = reasoning.get("max_tokens")
-            b_name = "reasoning.max_tokens"
-        else:
-            raw_b = default_budget
-            b_name = "default_budget"
-        if raw_b is not None:
-            b_int = _as_strict_int(raw_b, b_name)
-            if b_int < 0:
-                raise ValueError(f"{b_name} must be >= 0, got {b_int}")
-            think_budget = b_int if b_int > 0 else None
-
+    think_budget = _resolve_think_budget(req, th, th_type, reasoning, default_budget) if enable_thinking else None
     return enable_thinking, effort, think_budget
 
 
@@ -390,6 +459,37 @@ def _declared_tool_names(tools: Sequence[Mapping[str, Any]] | None) -> set[str]:
     return names
 
 
+def _parse_anthropic_tool_choice(tc: Any) -> tuple[str | None, bool]:
+    if not isinstance(tc, Mapping):
+        raise ValueError("Anthropic tool_choice must be an object")
+    dp = _optional_bool(tc.get("disable_parallel_tool_use"), "tool_choice.disable_parallel_tool_use") is True
+    kind = tc.get("type", "auto")
+    if kind == "auto":
+        return None, dp
+    if kind in ("none", "any"):
+        return str(kind), dp
+    if kind == "tool":
+        name = tc.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Anthropic tool_choice type='tool' requires a non-empty 'name'")
+        return name, dp
+    raise ValueError(f"Unsupported Anthropic tool_choice.type: {kind!r}")
+
+
+def _parse_openai_tool_choice(tc: Any) -> str | None:
+    if isinstance(tc, str):
+        mapping: dict[str, str | None] = {"auto": None, "none": "none", "required": "any"}
+        if tc not in mapping:
+            raise ValueError(f"Unsupported OpenAI tool_choice: {tc!r}")
+        return mapping[tc]
+    if isinstance(tc, Mapping):
+        fn = tc.get("function")
+        if tc.get("type") == "function" and isinstance(fn, Mapping) and isinstance(fn.get("name"), str) and fn["name"]:
+            return fn["name"]
+        raise ValueError("OpenAI object tool_choice must specify type='function' and function.name")
+    raise ValueError("OpenAI tool_choice must be a string or object")
+
+
 def tool_choice_of(
     req: Mapping[str, Any],
     api: str,
@@ -398,53 +498,21 @@ def tool_choice_of(
     """Parse `(choice, disable_parallel)` and validate named choices against declared `tools`."""
     tc = req.get("tool_choice")
     disable_parallel = False
-    if api == "openai" and req.get("parallel_tool_calls") is False:
-        disable_parallel = True
+    if api == "openai":
+        ptc = _optional_bool(req.get("parallel_tool_calls"), "parallel_tool_calls")
+        if ptc is False:
+            disable_parallel = True
 
     if tc is None:
         return None, disable_parallel
 
-    declared = _declared_tool_names(tools)
-    choice: str | None = None
-
     if api == "anthropic":
-        if not isinstance(tc, Mapping):
-            raise ValueError("Anthropic tool_choice must be an object")
-        if tc.get("disable_parallel_tool_use") is True:
-            disable_parallel = True
-        kind = tc.get("type", "auto")
-        if kind == "auto":
-            choice = None
-        elif kind == "none":
-            choice = "none"
-        elif kind == "any":
-            choice = "any"
-        elif kind == "tool":
-            name = tc.get("name")
-            if not isinstance(name, str) or not name:
-                raise ValueError("Anthropic tool_choice type='tool' requires a non-empty 'name'")
-            choice = name
-        else:
-            raise ValueError(f"Unsupported Anthropic tool_choice.type: {kind!r}")
+        choice, dp = _parse_anthropic_tool_choice(tc)
+        disable_parallel = disable_parallel or dp
     else:
-        if isinstance(tc, str):
-            if tc == "auto":
-                choice = None
-            elif tc == "none":
-                choice = "none"
-            elif tc == "required":
-                choice = "any"
-            else:
-                raise ValueError(f"Unsupported OpenAI tool_choice: {tc!r}")
-        elif isinstance(tc, Mapping):
-            fn = tc.get("function")
-            if tc.get("type") == "function" and isinstance(fn, Mapping) and isinstance(fn.get("name"), str) and fn["name"]:
-                choice = fn["name"]
-            else:
-                raise ValueError("OpenAI object tool_choice must specify type='function' and function.name")
-        else:
-            raise ValueError("OpenAI tool_choice must be a string or object")
+        choice = _parse_openai_tool_choice(tc)
 
+    declared = _declared_tool_names(tools)
     if choice == "any" and not declared:
         raise ValueError("tool_choice forces a tool call but no tools were provided")
     if choice not in (None, "none", "any") and choice not in declared:
@@ -473,7 +541,7 @@ def encode_prompt_with_suffix(
     """Encode `(base_ids, full_ids)` preserving canonical BPE merges across `forced_suffix`.
 
     Splits at the last `<|im_start|>assistant` boundary so long conversation histories are
-    tokenized only once while the assistant suffix gets exact BPE `\n\n` merging.
+    tokenized only once while the assistant suffix gets exact BPE `\\n\\n` merging.
     """
     if not forced_suffix:
         ids = tokenizer.encode_ids(rendered_prompt)
@@ -525,6 +593,40 @@ def _reject_multimodal_block(block: Mapping[str, Any]) -> None:
         raise ValueError(f"Multimodal content block {btype!r} is not supported (text-only v1)")
 
 
+def _require_optional_str(val: Any, name: str) -> str:
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise ValueError(f"{name} must be a string")
+    return val
+
+
+def _extract_text_content(
+    content: Any,
+    *,
+    strip_noise: bool,
+    allow_none: bool,
+    field_name: str,
+) -> str:
+    if content is None:
+        if allow_none:
+            return ""
+        raise ValueError(f"{field_name} must be a string or list of content blocks")
+    if isinstance(content, str):
+        return strip_prompt_noise(content) if strip_noise else content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for blk in content:
+            if not isinstance(blk, Mapping):
+                raise ValueError(f"{field_name} items must be objects")
+            _reject_multimodal_block(blk)
+            if blk.get("type") == "text":
+                txt = _require_optional_str(blk.get("text"), f"{field_name} text")
+                parts.append(strip_prompt_noise(txt) if strip_noise else txt)
+        return "\n".join(parts)
+    raise ValueError(f"{field_name} must be a string or list of content blocks")
+
+
 def _merge_leading_system_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive leading system messages with `\\n\\n` (Qwen3.8 requires a single leading system)."""
     if len(msgs) < 2 or msgs[0].get("role") != "system":
@@ -540,24 +642,12 @@ def _merge_leading_system_messages(msgs: list[dict[str, Any]]) -> list[dict[str,
     return [merged] + msgs[idx:]
 
 
-def _extract_anthropic_tool_result_text(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return strip_prompt_noise(content)
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if not isinstance(item, Mapping):
-                raise ValueError("tool_result content items must be objects")
-            _reject_multimodal_block(item)
-            if item.get("type") == "text":
-                text = item.get("text", "")
-                if not isinstance(text, str):
-                    raise ValueError("text block 'text' must be a string")
-                parts.append(strip_prompt_noise(text))
-        return "\n".join(parts)
-    raise ValueError("tool_result content must be a string or list of content blocks")
+def _extract_anthropic_tool_result_text(content: Any, *, is_error: bool = False) -> str:
+    # Never run `strip_prompt_noise` on tool results: coding agents return verbatim source code.
+    txt = _extract_text_content(content, strip_noise=False, allow_none=True, field_name="tool_result content")
+    if is_error:
+        return f"[ERROR]\n{txt}" if txt else "[ERROR]"
+    return txt
 
 
 def _convert_anthropic_user(content: Any) -> list[dict[str, Any]]:
@@ -573,25 +663,23 @@ def _convert_anthropic_user(content: Any) -> list[dict[str, Any]]:
         _reject_multimodal_block(block)
         btype = block.get("type")
         if btype == "text":
-            raw_t = block.get("text", "")
-            if not isinstance(raw_t, str):
-                raise ValueError("Anthropic text block 'text' must be a string")
+            raw_t = _require_optional_str(block.get("text"), "Anthropic text block 'text'")
             cleaned = strip_prompt_noise(raw_t)
             if cleaned.strip():
                 texts.append(cleaned)
         elif btype == "tool_result":
+            is_err = _optional_bool(block.get("is_error"), "tool_result.is_error") is True
             results.append(
                 {
                     "role": "tool",
-                    "content": _extract_anthropic_tool_result_text(block.get("content", "")),
-                    "tool_call_id": str(block.get("tool_use_id", "")),
+                    "content": _extract_anthropic_tool_result_text(block.get("content", ""), is_error=is_err),
+                    "tool_call_id": _require_optional_str(block.get("tool_use_id"), "tool_result.tool_use_id"),
                 }
             )
     out = list(results)
     if texts:
         out.append({"role": "user", "content": "\n".join(texts)})
     elif not results:
-        # Preserve standalone user turn even if noise-stripping emptied it.
         out.append({"role": "user", "content": ""})
     return out
 
@@ -610,31 +698,57 @@ def _convert_anthropic_assistant(content: Any) -> dict[str, Any]:
         _reject_multimodal_block(block)
         btype = block.get("type")
         if btype == "text":
-            texts.append(str(block.get("text", "")))
+            texts.append(_require_optional_str(block.get("text"), "Anthropic text block 'text'"))
         elif btype == "thinking":
-            thinks.append(str(block.get("thinking", "")))
+            thinks.append(_require_optional_str(block.get("thinking"), "Anthropic thinking block 'thinking'"))
         elif btype == "redacted_thinking":
             continue
         elif btype == "tool_use":
-            name = block.get("name")
-            if not isinstance(name, str) or not name:
-                raise ValueError("Anthropic tool_use block requires non-empty 'name'")
-            inp = block.get("input", {})
-            if not isinstance(inp, Mapping):
-                inp = {"_raw": inp}
-            calls.append(
-                {
-                    "id": str(block.get("id", "")),
-                    "type": "function",
-                    "function": {"name": name, "arguments": dict(inp)},
-                }
-            )
+            calls.append(_convert_anthropic_tool_use(block))
     msg: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts)}
     if thinks:
         msg["reasoning_content"] = "\n".join(thinks)
     if calls:
         msg["tool_calls"] = calls
     return msg
+
+
+def _convert_anthropic_tool_use(block: Mapping[str, Any]) -> dict[str, Any]:
+    name = block.get("name")
+    if not isinstance(name, str) or not name:
+        raise ValueError("Anthropic tool_use block requires non-empty 'name'")
+    inp = block.get("input", {})
+    if not isinstance(inp, Mapping):
+        inp = {"_raw": inp}
+    return {
+        "id": _require_optional_str(block.get("id"), "tool_use.id"),
+        "type": "function",
+        "function": {"name": name, "arguments": dict(inp)},
+    }
+
+
+def _normalize_anthropic_tools(raw_tools: Any) -> list[dict[str, Any]]:
+    if raw_tools is None:
+        return []
+    if not isinstance(raw_tools, list):
+        raise ValueError("'tools' must be a list")
+    tools: list[dict[str, Any]] = []
+    for t in raw_tools:
+        if not isinstance(t, Mapping):
+            raise ValueError("Each tool definition must be an object")
+        name = t.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Anthropic tool definition requires non-empty string 'name'")
+        desc = _require_optional_str(t.get("description"), "tool.description")
+        schema = t.get("input_schema")
+        if schema is None:
+            params: dict[str, Any] = {"type": "object", "properties": {}}
+        elif isinstance(schema, Mapping):
+            params = dict(schema)
+        else:
+            raise ValueError(f"Tool {name!r} input_schema must be an object")
+        tools.append({"type": "function", "function": {"name": name, "description": desc, "parameters": params}})
+    return tools
 
 
 def anthropic_to_messages(req: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -644,21 +758,10 @@ def anthropic_to_messages(req: Mapping[str, Any]) -> tuple[list[dict[str, Any]],
         raise ValueError("'messages' must be a non-empty list")
 
     msgs: list[dict[str, Any]] = []
-    sysm = req.get("system")
-    if sysm is not None:
-        if isinstance(sysm, str):
-            sys_text = strip_prompt_noise(sysm)
-        elif isinstance(sysm, list):
-            parts: list[str] = []
-            for blk in sysm:
-                if not isinstance(blk, Mapping):
-                    raise ValueError("Anthropic system blocks must be objects")
-                _reject_multimodal_block(blk)
-                if blk.get("type") == "text":
-                    parts.append(strip_prompt_noise(str(blk.get("text", ""))))
-            sys_text = "\n".join(p for p in parts if p)
-        else:
-            raise ValueError("Anthropic 'system' must be a string or list of text blocks")
+    if req.get("system") is not None:
+        sys_text = _extract_text_content(
+            req["system"], strip_noise=True, allow_none=False, field_name="Anthropic 'system'"
+        )
         if sys_text.strip():
             msgs.append({"role": "system", "content": sys_text})
 
@@ -672,43 +775,13 @@ def anthropic_to_messages(req: Mapping[str, Any]) -> tuple[list[dict[str, Any]],
         elif role == "assistant":
             msgs.append(_convert_anthropic_assistant(content))
         elif role == "system":
-            if isinstance(content, str):
-                cleaned = strip_prompt_noise(content)
-            elif isinstance(content, list):
-                s_parts = []
-                for blk in content:
-                    if isinstance(blk, Mapping):
-                        _reject_multimodal_block(blk)
-                        if blk.get("type") == "text":
-                            s_parts.append(strip_prompt_noise(str(blk.get("text", ""))))
-                cleaned = "\n".join(s_parts)
-            else:
-                raise ValueError("System message content must be string or list")
+            cleaned = _extract_text_content(content, strip_noise=True, allow_none=False, field_name="system content")
             if cleaned.strip():
                 msgs.append({"role": "system", "content": cleaned})
         else:
             raise ValueError(f"Unsupported Anthropic message role: {role!r}")
 
-    msgs = _merge_leading_system_messages(msgs)
-
-    raw_tools = req.get("tools") or []
-    if not isinstance(raw_tools, list):
-        raise ValueError("'tools' must be a list")
-    tools: list[dict[str, Any]] = []
-    for t in raw_tools:
-        if not isinstance(t, Mapping) or not isinstance(t.get("name"), str) or not t["name"]:
-            continue
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": t["name"],
-                    "description": str(t.get("description", "")),
-                    "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
-                },
-            }
-        )
-    return msgs, tools
+    return _merge_leading_system_messages(msgs), _normalize_anthropic_tools(req.get("tools"))
 
 
 def _parse_openai_tool_arguments(raw_args: Any) -> dict[str, Any]:
@@ -727,6 +800,93 @@ def _parse_openai_tool_arguments(raw_args: Any) -> dict[str, Any]:
     return {"_raw": raw_args}
 
 
+def _copy_openai_tool_calls(raw_tcs: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_tcs, list):
+        raise ValueError("message.tool_calls must be a list")
+    copied: list[dict[str, Any]] = []
+    for tc in raw_tcs:
+        if not isinstance(tc, Mapping):
+            raise ValueError("tool_call entries must be objects")
+        fn = tc.get("function")
+        if not isinstance(fn, Mapping) or not isinstance(fn.get("name"), str) or not fn["name"]:
+            raise ValueError("tool_call.function must have a non-empty 'name'")
+        copied.append(
+            {
+                "id": _require_optional_str(tc.get("id"), "tool_call.id"),
+                "type": "function",
+                "function": {
+                    "name": fn["name"],
+                    "arguments": _parse_openai_tool_arguments(fn.get("arguments")),
+                },
+            }
+        )
+    return copied
+
+
+def _convert_openai_message(m: Mapping[str, Any], *, seen_non_system: bool) -> tuple[dict[str, Any], bool]:
+    raw_role = m.get("role")
+    if raw_role == "developer":
+        # Leading developer messages become system; mid-conversation developer messages become user
+        # because Qwen3.8's chat template rejects non-leading system messages.
+        role = "user" if seen_non_system else "system"
+    else:
+        role = raw_role
+    if role not in ("system", "user", "assistant", "tool"):
+        raise ValueError(f"Unsupported OpenAI message role: {raw_role!r}")
+
+    strip_noise = role in ("system", "user")
+    content_str = _extract_text_content(
+        m.get("content"), strip_noise=strip_noise, allow_none=True, field_name="Message content"
+    )
+    out_m: dict[str, Any] = {"role": role, "content": content_str}
+    if role == "tool" and m.get("tool_call_id") is not None:
+        out_m["tool_call_id"] = _require_optional_str(m.get("tool_call_id"), "tool_call_id")
+    if m.get("name") is not None:
+        out_m["name"] = _require_optional_str(m.get("name"), "message.name")
+
+    rc = m.get("reasoning_content")
+    if rc is None and isinstance(m.get("reasoning"), str):
+        rc = m["reasoning"]
+    if isinstance(rc, str) and rc:
+        out_m["reasoning_content"] = rc
+
+    if m.get("tool_calls"):
+        out_m["tool_calls"] = _copy_openai_tool_calls(m["tool_calls"])
+
+    return out_m, seen_non_system or (role != "system")
+
+
+def _normalize_openai_tools(raw_tools: Any) -> list[dict[str, Any]]:
+    if raw_tools is None:
+        return []
+    if not isinstance(raw_tools, list):
+        raise ValueError("'tools' must be a list")
+    tools: list[dict[str, Any]] = []
+    for t in raw_tools:
+        if not isinstance(t, Mapping):
+            raise ValueError("Each tool definition must be an object")
+        fn = t.get("function")
+        if t.get("type") not in (None, "function") or not isinstance(fn, Mapping):
+            raise ValueError("OpenAI tool definition must specify type='function' and object 'function'")
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("OpenAI tool.function requires non-empty string 'name'")
+        desc = _require_optional_str(fn.get("description"), "tool.function.description")
+        params = fn.get("parameters")
+        if params is not None and not isinstance(params, Mapping):
+            raise ValueError(f"Tool {name!r} parameters must be an object")
+        entry: dict[str, Any] = {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": dict(params) if isinstance(params, Mapping) else {"type": "object", "properties": {}},
+            },
+        }
+        tools.append(entry)
+    return tools
+
+
 def openai_to_messages(req: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Convert an OpenAI `/v1/chat/completions` request into `(messages, tools)` without mutating `req`."""
     raw_msgs = req.get("messages")
@@ -734,78 +894,14 @@ def openai_to_messages(req: Mapping[str, Any]) -> tuple[list[dict[str, Any]], li
         raise ValueError("'messages' must be a non-empty list")
 
     msgs: list[dict[str, Any]] = []
+    seen_non_system = False
     for m in raw_msgs:
         if not isinstance(m, Mapping):
             raise ValueError("Each message must be an object")
-        role = m.get("role")
-        if role == "developer":
-            role = "system"
-        if role not in ("system", "user", "assistant", "tool"):
-            raise ValueError(f"Unsupported OpenAI message role: {role!r}")
-
-        raw_content = m.get("content")
-        if raw_content is None:
-            content_str = ""
-        elif isinstance(raw_content, str):
-            content_str = strip_prompt_noise(raw_content) if role in ("system", "user", "tool") else raw_content
-        elif isinstance(raw_content, list):
-            parts: list[str] = []
-            for blk in raw_content:
-                if not isinstance(blk, Mapping):
-                    raise ValueError("Message content items must be objects")
-                _reject_multimodal_block(blk)
-                if blk.get("type") == "text":
-                    txt = blk.get("text", "")
-                    if not isinstance(txt, str):
-                        raise ValueError("Content text item must be a string")
-                    parts.append(strip_prompt_noise(txt) if role in ("system", "user", "tool") else txt)
-            content_str = "\n".join(parts)
-        else:
-            raise ValueError("Message content must be a string, list, or null")
-
-        out_m: dict[str, Any] = {"role": role, "content": content_str}
-        if role == "tool" and m.get("tool_call_id") is not None:
-            out_m["tool_call_id"] = str(m["tool_call_id"])
-        if m.get("name") is not None:
-            out_m["name"] = str(m["name"])
-
-        rc = m.get("reasoning_content")
-        if rc is None and isinstance(m.get("reasoning"), str):
-            rc = m["reasoning"]
-        if isinstance(rc, str) and rc:
-            out_m["reasoning_content"] = rc
-
-        raw_tcs = m.get("tool_calls")
-        if raw_tcs:
-            if not isinstance(raw_tcs, list):
-                raise ValueError("message.tool_calls must be a list")
-            copied_tcs: list[dict[str, Any]] = []
-            for tc in raw_tcs:
-                if not isinstance(tc, Mapping):
-                    raise ValueError("tool_call entries must be objects")
-                fn = tc.get("function")
-                if not isinstance(fn, Mapping) or not isinstance(fn.get("name"), str) or not fn["name"]:
-                    raise ValueError("tool_call.function must have a non-empty 'name'")
-                copied_tcs.append(
-                    {
-                        "id": str(tc.get("id", "")),
-                        "type": "function",
-                        "function": {
-                            "name": fn["name"],
-                            "arguments": _parse_openai_tool_arguments(fn.get("arguments")),
-                        },
-                    }
-                )
-            out_m["tool_calls"] = copied_tcs
+        out_m, seen_non_system = _convert_openai_message(m, seen_non_system=seen_non_system)
         msgs.append(out_m)
 
-    msgs = _merge_leading_system_messages(msgs)
-
-    raw_tools = req.get("tools") or []
-    if not isinstance(raw_tools, list):
-        raise ValueError("'tools' must be a list")
-    tools = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
-    return msgs, tools
+    return _merge_leading_system_messages(msgs), _normalize_openai_tools(req.get("tools"))
 
 
 # ---------------------------------------------------------------------------
@@ -830,23 +926,43 @@ def _trim_single_edge_newlines(val: str) -> str:
 
 
 def _collect_schema_types(prop_schema: Mapping[str, Any] | None) -> set[str]:
+    """Iteratively collect JSON Schema types across `type`, `anyOf`, and `oneOf` (RecursionError-proof)."""
     if not isinstance(prop_schema, Mapping):
         return set()
     allowed: set[str] = set()
-    t = prop_schema.get("type")
-    if isinstance(t, str):
-        allowed.add(t)
-    elif isinstance(t, list):
-        for item in t:
-            if isinstance(item, str):
-                allowed.add(item)
-    for union_key in ("anyOf", "oneOf"):
-        variants = prop_schema.get(union_key)
-        if isinstance(variants, list):
-            for variant in variants:
-                if isinstance(variant, Mapping):
-                    allowed.update(_collect_schema_types(variant))
+    stack: list[tuple[Mapping[str, Any], int]] = [(prop_schema, 0)]
+    visited = 0
+    while stack and visited < _MAX_SCHEMA_NODES:
+        cur, depth = stack.pop()
+        visited += 1
+        t = cur.get("type")
+        if isinstance(t, str):
+            allowed.add(t)
+        elif isinstance(t, list):
+            for item in t:
+                if isinstance(item, str):
+                    allowed.add(item)
+        if depth >= _MAX_SCHEMA_DEPTH:
+            continue
+        for union_key in ("anyOf", "oneOf"):
+            variants = cur.get(union_key)
+            if isinstance(variants, list):
+                for variant in variants:
+                    if isinstance(variant, Mapping):
+                        stack.append((variant, depth + 1))
     return allowed
+
+
+def _matches_string_enum_or_const(prop_schema: Mapping[str, Any] | None, raw: str) -> bool:
+    if not isinstance(prop_schema, Mapping):
+        return False
+    const_val = prop_schema.get("const")
+    if isinstance(const_val, str) and const_val == raw:
+        return True
+    enum_vals = prop_schema.get("enum")
+    if isinstance(enum_vals, list) and any(isinstance(v, str) and v == raw for v in enum_vals):
+        return True
+    return False
 
 
 def _matches_schema_type(val: Any, allowed: set[str]) -> bool:
@@ -869,9 +985,9 @@ def _matches_schema_type(val: Any, allowed: set[str]) -> bool:
 
 
 def _coerce_param_value(raw: str, prop_schema: Mapping[str, Any] | None) -> Any:
-    """Union-safe JSON coercion matching `parameters` / `input_schema` without corrupting strings."""
+    """Union-safe JSON coercion matching `parameters`/`input_schema` without stripping string quotes."""
     allowed = _collect_schema_types(prop_schema)
-    if allowed == {"string"}:
+    if allowed == {"string"} or _matches_string_enum_or_const(prop_schema, raw):
         return raw
 
     stripped = raw.strip()
@@ -883,6 +999,10 @@ def _coerce_param_value(raw: str, prop_schema: Mapping[str, Any] | None) -> Any:
     except ValueError:
         return raw
 
+    # CRITICAL: qwen3_coder XML bodies are raw unquoted text — NEVER unwrap JSON string literals
+    # (prevents stripping literal quotes/escapes on nullable `["string", "null"]` or `anyOf` schemas).
+    if isinstance(parsed, str):
+        return raw
     if not allowed:
         return parsed
     if _matches_schema_type(parsed, allowed):
@@ -940,7 +1060,6 @@ def _parse_parameters_linear(func_body: str, props: Mapping[str, Any]) -> dict[s
             search = c_idx + close_len
 
         if matched_close < 0:
-            # No closing `</parameter>` exists anywhere in the remaining text -> exit in O(N).
             break
         raw_val = _trim_single_edge_newlines(func_body[val_start:matched_close])
         if key:
@@ -986,10 +1105,16 @@ def parse_tool_call_body(
             if c_idx < 0:
                 break
             q = _skip_ws(body, c_idx + close_len)
-            if q == n or body.startswith(fn_open, q) or body.startswith("</tool_call>", q):
+            if q == n or body.startswith(fn_open, q):
                 matched_close = c_idx
                 next_cur = q
                 break
+            if body.startswith("</tool_call>", q):
+                after_tc = _skip_ws(body, q + len("</tool_call>"))
+                if after_tc == n or body.startswith("<tool_call>", after_tc):
+                    matched_close = c_idx
+                    next_cur = q
+                    break
             # Embedded literal `</function>` inside code parameter: keep scanning.
             search = c_idx + close_len
 
@@ -1002,6 +1127,37 @@ def parse_tool_call_body(
         cur = next_cur
 
     return calls
+
+
+def _is_preceded_by_fn_close(text: str, start: int, end_idx: int) -> bool:
+    p = end_idx - 1
+    while p >= start and text[p].isspace():
+        p -= 1
+    return text.endswith("</function>", start, p + 1)
+
+
+def _find_matching_tool_call_end(text: str, body_start: int) -> int:
+    """Locate the closing `</tool_call>` in O(N) time, skipping embedded `</tool_call>` inside code args."""
+    close_tc = "</tool_call>"
+    open_tc = "<tool_call>"
+    close_len = len(close_tc)
+    n = len(text)
+    search = body_start
+    first_close = -1
+    last_fn_close = -1
+    while search < n:
+        c_idx = text.find(close_tc, search)
+        if c_idx < 0:
+            break
+        if first_close < 0:
+            first_close = c_idx
+        if _is_preceded_by_fn_close(text, body_start, c_idx):
+            q = _skip_ws(text, c_idx + close_len)
+            if q == n or text.startswith(open_tc, q):
+                return c_idx
+            last_fn_close = c_idx
+        search = c_idx + close_len
+    return last_fn_close if last_fn_close >= 0 else first_close
 
 
 def parse_qwen3_coder_tool_calls(
@@ -1024,7 +1180,7 @@ def parse_qwen3_coder_tool_calls(
         if start < 0:
             break
         body_start = start + len(open_tc)
-        end = text.find(close_tc, body_start)
+        end = _find_matching_tool_call_end(text, body_start)
         if end < 0:
             break
         calls.extend(parse_tool_call_body(text[body_start:end], tools=tools, id_prefix=id_prefix))
@@ -1091,16 +1247,64 @@ class StopFilter:
         return out
 
 
+class _Utf8TokenDecoder:
+    """Incremental CJK-safe bounded UTF-8 token decoder (`skip_special_tokens=False`)."""
+
+    def __init__(self, tok: TokenizerAdapter, max_utf8_buffer: int) -> None:
+        self.tok = tok
+        self.max_utf8_buffer = max(1, int(max_utf8_buffer))
+        self._buf: list[int] = []
+        self._emitted: int = 0
+        self._stall: int = 0
+
+    def feed(self, tok_id: int) -> str:
+        self._buf.append(tok_id)
+        piece = self.tok.decode_ids(self._buf, skip_special_tokens=False)
+        if not piece.endswith("\ufffd"):
+            delta = piece[self._emitted :]
+            self._buf = []
+            self._emitted = 0
+            self._stall = 0
+            return delta
+
+        safe_end = len(piece.rstrip("\ufffd"))
+        if safe_end > self._emitted:
+            out = piece[self._emitted : safe_end]
+            self._emitted = safe_end
+            self._stall = 0
+            while len(self._buf) > self.max_utf8_buffer:
+                self._buf.pop(0)
+                shorter = self.tok.decode_ids(self._buf, skip_special_tokens=False)
+                self._emitted = len(shorter.rstrip("\ufffd"))
+            return out
+
+        self._stall += 1
+        if self._stall >= self.max_utf8_buffer:
+            return self.flush()
+        return ""
+
+    def flush(self) -> str:
+        if not self._buf:
+            return ""
+        piece = self.tok.decode_ids(self._buf, skip_special_tokens=False)
+        delta = piece[self._emitted :]
+        self._buf = []
+        self._emitted = 0
+        self._stall = 0
+        return delta
+
+
 class TokenStream:
     """Incremental token -> `(kind, payload)` parser (`kind` in `{'thinking', 'text', 'tool'}`).
 
     Features:
     - `skip_special_tokens=False` + explicit EOS `stop_ids` filtering.
-    - Bounded CJK-safe UTF-8 buffer: emits valid prefix immediately, compacts to `<= max_utf8_buffer`
-      tokens, and force-flushes after `max_utf8_buffer` (4) consecutive stalled tokens so literal
-      `U+FFFD` output never hangs the stream.
-    - Buffers `<tool_call>...</tool_call>` only when `enable_tools=True`; flushes truncated
-      `<tool_call>` blocks cleanly as `"text"` on `flush()` (e.g. `max_tokens` hit).
+    - Bounded CJK-safe UTF-8 decoding (max 4 consecutive stalled tokens, immune to literal U+FFFD).
+    - Exact Turn-2 prefix-cache newline normalization: holds 1 trailing `\\n` in thinking mode
+      (discarded on `</think>`), consumes up to 2 structural `\\n` immediately after `</think>`,
+      and holds 1 structural `\\n` between consecutive `<tool_call>` blocks.
+    - Dedicated token-ID fast-path (`</think>`, `<tool_call>`, `</tool_call>`) plus O(N) string
+      fallback for synthetic tokenizers where marker IDs are absent.
     """
 
     def __init__(
@@ -1127,76 +1331,161 @@ class TokenStream:
         self.tool_start_id: int | None = tokenizer.token_to_id("<tool_call>")
         self.tool_end_id: int | None = tokenizer.token_to_id("</tool_call>")
 
-        self._buf: list[int] = []
-        self._emitted: int = 0
-        self._stall: int = 0
+        self._dec = _Utf8TokenDecoder(tokenizer, self.max_utf8_buffer)
+        self._tool_dec = _Utf8TokenDecoder(tokenizer, self.max_utf8_buffer)
         self._tool_buf: list[int] = []
+        self._tool_parts: list[str] = [initial_tool_prefix] if initial_tool_prefix else []
+        self._tool_tail: str = initial_tool_prefix[-64:]
         self._tool_prefix: str = initial_tool_prefix
+        self._tag_buf: str = ""
+        self._hold_think_nl: bool = False
+        self._skip_text_nl: int = 0
+        self._expect_inter_tool_nl: bool = False
+        self._hold_inter_tool_nl: bool = False
         self.truncated_tool_call: bool = False
 
-    def _flush_utf8_buf(self) -> list[tuple[str, Any]]:
-        if not self._buf:
+    def _emit_thinking(self, text: str) -> list[tuple[str, Any]]:
+        if not text:
             return []
-        piece = self.tok.decode_ids(self._buf, skip_special_tokens=False)
-        delta = piece[self._emitted :]
-        self._buf = []
-        self._emitted = 0
-        self._stall = 0
-        return [(self.mode, delta)] if delta else []
+        if self._hold_think_nl:
+            text = "\n" + text
+            self._hold_think_nl = False
+        if text.endswith("\n"):
+            self._hold_think_nl = True
+            text = text[:-1]
+        return [("thinking", text)] if text else []
+
+    def _emit_text(self, text: str) -> list[tuple[str, Any]]:
+        if not text:
+            return []
+        if self._skip_text_nl > 0:
+            while self._skip_text_nl > 0 and text.startswith("\n"):
+                text = text[1:]
+                self._skip_text_nl -= 1
+            if text:
+                self._skip_text_nl = 0
+        if not text:
+            return []
+        if self._expect_inter_tool_nl:
+            self._expect_inter_tool_nl = False
+            if text.startswith("\n"):
+                self._hold_inter_tool_nl = True
+                text = text[1:]
+                if not text:
+                    return []
+        if self._hold_inter_tool_nl:
+            text = "\n" + text
+            self._hold_inter_tool_nl = False
+        return [("text", text)]
+
+    def _enter_text_from_think(self) -> None:
+        self._hold_think_nl = False
+        self.mode = "text"
+        self._skip_text_nl = 2
+
+    def _enter_tool_mode(self, initial_prefix: str = "") -> None:
+        self._skip_text_nl = 0
+        self._expect_inter_tool_nl = False
+        self._hold_inter_tool_nl = False
+        self.mode = "tool"
+        self._tool_buf = []
+        self._tool_dec = _Utf8TokenDecoder(self.tok, self.max_utf8_buffer)
+        self._tool_prefix = initial_prefix
+        self._tool_parts = [initial_prefix] if initial_prefix else []
+        self._tool_tail = initial_prefix[-64:]
 
     def _finalize_tool_block(self, raw_body: str) -> list[tuple[str, Any]]:
         self.mode = "text"
         self._tool_buf = []
+        self._tool_parts = []
+        self._tool_tail = ""
         self._tool_prefix = ""
         calls = parse_tool_call_body(raw_body, tools=self.tools, id_prefix=self.id_prefix)
         if calls:
+            self._expect_inter_tool_nl = True
             return [("tool", c) for c in calls]
-        # Malformed <tool_call> with 0 valid <function=...> falls back to raw text rather than dropping output.
         return [("text", f"<tool_call>{raw_body}</tool_call>")]
 
     def _feed_tool_token(self, tok_id: int) -> list[tuple[str, Any]]:
-        if self.tool_end_id is not None and tok_id == self.tool_end_id:
-            body = self._tool_prefix + self.tok.decode_ids(self._tool_buf, skip_special_tokens=False)
-            return self._finalize_tool_block(body)
-        self._tool_buf.append(tok_id)
-        if self.tool_end_id is None:
-            decoded = self._tool_prefix + self.tok.decode_ids(self._tool_buf, skip_special_tokens=False)
-            end_pos = decoded.find("</tool_call>")
-            if end_pos >= 0:
-                body = decoded[:end_pos]
-                tail = decoded[end_pos + len("</tool_call>") :]
-                events = self._finalize_tool_block(body)
-                if tail:
-                    events.append(("text", tail))
-                return events
-        return []
+        if self.tool_end_id is not None:
+            if tok_id == self.tool_end_id:
+                body = self._tool_prefix + self.tok.decode_ids(self._tool_buf, skip_special_tokens=False)
+                return self._finalize_tool_block(body)
+            self._tool_buf.append(tok_id)
+            return []
 
-    def _decode_buffered_token(self, tok_id: int) -> list[tuple[str, Any]]:
-        self._buf.append(tok_id)
-        piece = self.tok.decode_ids(self._buf, skip_special_tokens=False)
-        if not piece.endswith("\ufffd"):
-            delta = piece[self._emitted :]
-            self._buf = []
-            self._emitted = 0
-            self._stall = 0
-            return [(self.mode, delta)] if delta else []
+        # O(N) incremental string fallback when `tool_end_id is None`.
+        delta = self._tool_dec.feed(tok_id)
+        if not delta:
+            return []
+        self._tool_parts.append(delta)
+        self._tool_tail = (self._tool_tail + delta)[-64:]
+        if "</tool_call>" not in self._tool_tail:
+            return []
+        full = "".join(self._tool_parts)
+        return self._try_close_tool_from_text(full)
 
-        safe_end = len(piece.rstrip("\ufffd"))
+    def _try_close_tool_from_text(self, full: str) -> list[tuple[str, Any]]:
+        close_tc = "</tool_call>"
+        if "<function=" not in full:
+            end_pos = full.find(close_tc)
+        else:
+            end_pos = _find_matching_tool_call_end(full, 0)
+            if end_pos >= 0 and not _is_preceded_by_fn_close(full, 0, end_pos):
+                return []
+        if end_pos < 0:
+            return []
+        body = full[:end_pos]
+        tail = full[end_pos + len(close_tc) :]
+        events = self._finalize_tool_block(body)
+        if tail:
+            events.extend(self._process_decoded_chunk(tail))
+        return events
+
+    def _scan_tag(self, pending: str, tag: str, emit_fn: Callable[[str], list[tuple[str, Any]]]) -> tuple[list[tuple[str, Any]], str | None]:
+        buf = self._tag_buf + pending
+        idx = buf.find(tag)
+        if idx >= 0:
+            self._tag_buf = ""
+            return emit_fn(buf[:idx]), buf[idx + len(tag) :]
+        keep = min(len(buf), len(tag) - 1)
+        events = emit_fn(buf[:-keep]) if len(buf) > keep else []
+        self._tag_buf = buf[-keep:] if keep else ""
+        return events, None
+
+    def _process_decoded_chunk(self, text: str) -> list[tuple[str, Any]]:
         events: list[tuple[str, Any]] = []
-        if safe_end > self._emitted:
-            events.append((self.mode, piece[self._emitted : safe_end]))
-            self._emitted = safe_end
-            self._stall = 0
-            while len(self._buf) > self.max_utf8_buffer:
-                self._buf.pop(0)
-                shorter = self.tok.decode_ids(self._buf, skip_special_tokens=False)
-                self._emitted = len(shorter.rstrip("\ufffd"))
-            return events
-
-        self._stall += 1
-        if self._stall >= self.max_utf8_buffer:
-            return self._flush_utf8_buf()
-        return []
+        pending = text
+        while pending:
+            if self.mode == "thinking":
+                if self.think_end_id is not None:
+                    events.extend(self._emit_thinking(pending))
+                    break
+                ev, after = self._scan_tag(pending, "</think>", self._emit_thinking)
+                events.extend(ev)
+                if after is None:
+                    break
+                self._enter_text_from_think()
+                pending = after
+                continue
+            if self.mode == "text":
+                if not self.enable_tools or self.tool_start_id is not None:
+                    events.extend(self._emit_text(pending))
+                    break
+                ev, after = self._scan_tag(pending, "<tool_call>", self._emit_text)
+                events.extend(ev)
+                if after is None:
+                    break
+                self._enter_tool_mode("")
+                pending = after
+                continue
+            self._tool_prefix += pending
+            self._tool_parts.append(pending)
+            self._tool_tail = (self._tool_tail + pending)[-64:]
+            if "</tool_call>" in self._tool_tail:
+                events.extend(self._try_close_tool_from_text("".join(self._tool_parts)))
+            break
+        return events
 
     def feed(self, tok_id: int) -> list[tuple[str, Any]]:
         t = int(tok_id)
@@ -1205,32 +1494,55 @@ class TokenStream:
         if self.mode == "tool":
             return self._feed_tool_token(t)
         if self.mode == "thinking" and self.think_end_id is not None and t == self.think_end_id:
-            ev = self._flush_utf8_buf()
-            self.mode = "text"
+            ev = self._emit_thinking(self._dec.flush())
+            self._enter_text_from_think()
             return ev
         if self.mode == "text" and self.enable_tools and self.tool_start_id is not None and t == self.tool_start_id:
-            ev = self._flush_utf8_buf()
-            self.mode = "tool"
-            self._tool_buf = []
-            self._tool_prefix = ""
+            ev = self._emit_text(self._dec.flush())
+            self._enter_tool_mode("")
             return ev
-        return self._decode_buffered_token(t)
+        return self._process_decoded_chunk(self._dec.feed(t))
 
     def flush(self) -> list[tuple[str, Any]]:
         if self.mode == "tool":
-            raw_body = self._tool_prefix + self.tok.decode_ids(self._tool_buf, skip_special_tokens=False)
+            if self.tool_end_id is not None:
+                raw_body = self._tool_prefix + self.tok.decode_ids(self._tool_buf, skip_special_tokens=False)
+            else:
+                tail = self._tool_dec.flush()
+                if tail:
+                    self._tool_parts.append(tail)
+                raw_body = "".join(self._tool_parts)
             self._tool_buf = []
+            self._tool_parts = []
+            self._tool_tail = ""
             self._tool_prefix = ""
             self.mode = "text"
             self.truncated_tool_call = True
-            text = f"<tool_call>{raw_body}"
-            return [("text", text)] if raw_body else [("text", "<tool_call>")]
-        return self._flush_utf8_buf()
+            return [("text", f"<tool_call>{raw_body}")] if raw_body else [("text", "<tool_call>")]
+
+        events: list[tuple[str, Any]] = []
+        rem = self._dec.flush()
+        if rem:
+            events.extend(self._process_decoded_chunk(rem))
+        if self._tag_buf:
+            tag_rem = self._tag_buf
+            self._tag_buf = ""
+            if self.mode == "thinking":
+                events.extend(self._emit_thinking(tag_rem))
+            else:
+                events.extend(self._emit_text(tag_rem))
+        if self.mode == "thinking" and self._hold_think_nl:
+            self._hold_think_nl = False
+            events.append(("thinking", "\n"))
+        self._hold_inter_tool_nl = False
+        self._expect_inter_tool_nl = False
+        return events
 
 
 __all__ = [
     "ChatTemplateRenderer",
     "DEFAULT_REASONING_EFFORT",
+    "MAX_JSON_DEPTH",
     "MAX_STOP_SEQUENCES",
     "MAX_STOP_SEQUENCE_LEN",
     "MAX_UTF8_BUFFER_TOKENS",

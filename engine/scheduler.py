@@ -25,7 +25,6 @@ from __future__ import annotations
 import collections
 import gc
 import math
-import re
 import threading
 import time
 import traceback
@@ -38,7 +37,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from engine.config import Cfg
+from engine.config import STRIP_PATTERNS, Cfg, strip_prompt_noise
 from engine.engine import (
     MAX_STOP_IDS,
     DeviceSampler,
@@ -51,11 +50,7 @@ from engine.engine import (
 DEFAULT_PREFILL_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024)
 DEFAULT_HBM_MARGIN_GB: float = 1.50
 _INT32_MAX: int = (1 << 31) - 1
-
-# Linear-time (ReDoS-free) patterns for Claude Code volatile headers/reminders.
-_TOTAL_TOKENS_RE: re.Pattern[str] = re.compile(r"<total_tokens>[^<]*</total_tokens>")
-_BILLING_HEADER_RE: re.Pattern[str] = re.compile(r"x-anthropic-billing-header:[^\n]*\n?")
-STRIP_PATTERNS: tuple[re.Pattern[str], ...] = (_TOTAL_TOKENS_RE, _BILLING_HEADER_RE)
+_HEALTH_HBM_TTL_S: float = 2.0
 
 
 class QueueFullError(RuntimeError):
@@ -66,41 +61,17 @@ class QueueTimeoutError(TimeoutError):
     """Raised/recorded when a request waits longer than `max_wait_s` in queue (HTTP 503)."""
 
 
-def _strip_total_tokens_linear(text: str) -> str:
-    """Remove `<total_tokens>...</total_tokens>` and surrounding whitespace in strict O(N) time."""
-    if "<total_tokens>" not in text:
-        return text
-    n = len(text)
-    spans: list[tuple[int, int]] = []
-    for m in _TOTAL_TOKENS_RE.finditer(text):
-        s, e = m.start(), m.end()
-        while s > 0 and text[s - 1].isspace():
-            s -= 1
-        while e < n and text[e].isspace():
-            e += 1
-        if spans and s <= spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], e))
-        else:
-            spans.append((s, e))
-    if not spans:
-        return text
-    parts: list[str] = []
-    cur = 0
-    for s, e in spans:
-        if cur < s:
-            parts.append(text[cur:s])
-        cur = e
-    if cur < n:
-        parts.append(text[cur:])
-    return "".join(parts)
-
-
-def strip_prompt_noise(text: str) -> str:
-    """Strip volatile Claude Code headers/reminders in O(N) time to preserve KV prefix caching."""
-    text = _strip_total_tokens_linear(text)
-    if "x-anthropic-billing-header:" in text:
-        text = _BILLING_HEADER_RE.sub("", text)
-    return text
+def _copy_state_safe(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Snapshot `state` safely even if the engine thread inserts new keys concurrently."""
+    for _ in range(8):
+        try:
+            snap = dict(state)
+            break
+        except RuntimeError:
+            continue
+    else:
+        snap = {}
+    return {k: v for k, v in snap.items() if not isinstance(v, float) or math.isfinite(v)}
 
 
 def free_gb_chip0(d0: Any) -> float:
@@ -930,6 +901,10 @@ class Scheduler:
         self._t_step: float | None = None
         self.thread: threading.Thread | None = None
         self.steps: int = 0
+        self._health_lock = threading.Lock()
+        self._cached_hbm_free_gb: float | None = None
+        self._cached_hbm_in_use_gb: float | None = None
+        self._cached_hbm_ts: float = 0.0
 
     # ---- Client API ----
 
@@ -1062,11 +1037,57 @@ class Scheduler:
         self._grave = None
 
     @property
+    def max_len(self) -> int:
+        return int(self.eng.cfg.max_len)
+
+    @property
+    def vocab_size(self) -> int:
+        return int(self.eng.cfg.vocab_size)
+
+    @property
     def n_sets(self) -> int:
         return len(self.active) + len(self.live)
 
     def free_gb(self) -> float:
         return free_gb_chip0(self.eng.mesh.devices.flat[0])
+
+    def _refresh_hbm_cache(self, *, force: bool = False) -> None:
+        """Refresh cached chip-0 HBM stats on the owning engine thread (TTL-throttled)."""
+        now = time.monotonic()
+        if not force and self._cached_hbm_ts > 0.0 and (now - self._cached_hbm_ts) < _HEALTH_HBM_TTL_S:
+            return
+        d0 = self.eng.mesh.devices.flat[0]
+        f_gb = free_gb_chip0(d0)
+        in_use = in_use_free_gb(d0)
+        with self._health_lock:
+            self._cached_hbm_free_gb = f_gb
+            self._cached_hbm_in_use_gb = in_use
+            self._cached_hbm_ts = now
+
+    def health_snapshot(self) -> dict[str, Any]:
+        """Thread-safe O(1) health snapshot without calling `jax.live_arrays()` from HTTP threads."""
+        thread_alive = self.thread is not None and self.thread.is_alive()
+        if not thread_alive:
+            self._refresh_hbm_cache(force=False)
+        with self._health_lock:
+            hbm_free = self._cached_hbm_free_gb
+            hbm_in_use = self._cached_hbm_in_use_gb
+        cfg = self.eng.cfg
+        return {
+            "layers": int(cfg.num_hidden_layers),
+            "max_len": int(cfg.max_len),
+            "max_streams": int(self.max_streams),
+            "max_sets": int(self.max_sets),
+            "max_queue": self.max_queue,
+            "piece": int(self.piece),
+            "buckets": list(self.prefill_buckets),
+            "active": len(self.active),
+            "pending": len(self.pending),
+            "live_contexts": len(self.live),
+            "hbm_free_gb": hbm_free,
+            "hbm_free_in_use_gb": hbm_in_use,
+            "state": _copy_state_safe(self.state),
+        }
 
     def _clear_mtp_batch(self) -> None:
         batch = self._mtp_batch
@@ -1259,6 +1280,7 @@ class Scheduler:
 
     def run(self) -> None:
         try:
+            self._refresh_hbm_cache(force=True)
             while not self._stop:
                 candidate, to_fail = self._wait_or_peek()
                 for req, err, reason in to_fail:
@@ -1266,11 +1288,14 @@ class Scheduler:
                 if self._stop:
                     break
                 if candidate is not None and self._try_admit_candidate(candidate):
+                    self._refresh_hbm_cache()
                     continue
                 if self.active:
                     self._safe_step()
+                    self._refresh_hbm_cache()
         finally:
             self._cleanup_resources()
+            self._refresh_hbm_cache(force=True)
             self._idle.set()
 
     def _safe_step(self) -> None:

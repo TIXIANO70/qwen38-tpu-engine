@@ -471,7 +471,7 @@ requires-dist = [
     { name = "flatbuffers", specifier = ">=24.0,<28" },
     { name = "jax", specifier = ">=0.10.2,<0.11" },
     { name = "jax", extras = ["tpu"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tpu'", specifier = "==0.10.2" },
-    { name = "jinja2", specifier = ">=3.1,<4" },
+    { name = "jinja2", specifier = ">=3.1.6,<4" },
     { name = "libtpu", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tpu'", specifier = "==0.0.42.*", index = "https://storage.googleapis.com/jax-releases/libtpu_releases.html" },
     { name = "ml-dtypes", specifier = ">=0.5,<1" },
     { name = "numpy", specifier = ">=2.0,<3" },
@@ -480,10 +480,10 @@ requires-dist = [
 provides-extras = ["tpu"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8.0" }]
+dev = [{ name = "pytest", specifier = ">=8.0,<10" }]
 parity = [
-    { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.6.0" },
-    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.6.0", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.6.0,<3" },
+    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.6.0,<3", index = "https://download.pytorch.org/whl/cpu" },
     { name = "transformers", specifier = ">=5.16.1,<6" },
 ]
 

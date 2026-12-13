@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -415,3 +416,60 @@ class Cfg:
             mtp_h_post_norm=self.mtp_h_post_norm,
             mtp_recur_post_norm=self.mtp_recur_post_norm,
         )
+
+
+# Linear-time (ReDoS-free) patterns for Claude Code volatile headers/reminders.
+# Kept in pure-stdlib `engine/config.py` so `server/parsers.py` stays JAX-free.
+_TOTAL_TOKENS_RE: re.Pattern[str] = re.compile(r"<total_tokens>[^<]*</total_tokens>")
+_BILLING_HEADER_RE: re.Pattern[str] = re.compile(r"x-anthropic-billing-header:[^\n]*\n?")
+STRIP_PATTERNS: tuple[re.Pattern[str], ...] = (_TOTAL_TOKENS_RE, _BILLING_HEADER_RE)
+
+
+def _strip_total_tokens_linear(text: str) -> str:
+    """Remove `<total_tokens>...</total_tokens>` and surrounding whitespace in strict O(N) time."""
+    if "<total_tokens>" not in text:
+        return text
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    for m in _TOTAL_TOKENS_RE.finditer(text):
+        s, e = m.start(), m.end()
+        while s > 0 and text[s - 1].isspace():
+            s -= 1
+        while e < n and text[e].isspace():
+            e += 1
+        if spans and s <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], e))
+        else:
+            spans.append((s, e))
+    if not spans:
+        return text
+    parts: list[str] = []
+    cur = 0
+    for s, e in spans:
+        if cur < s:
+            parts.append(text[cur:s])
+        cur = e
+    if cur < n:
+        parts.append(text[cur:])
+    return "".join(parts)
+
+
+def strip_prompt_noise(text: str) -> str:
+    """Strip volatile Claude Code headers/reminders in O(N) time to preserve KV prefix caching."""
+    text = _strip_total_tokens_linear(text)
+    if "x-anthropic-billing-header:" in text:
+        text = _BILLING_HEADER_RE.sub("", text)
+    return text
+
+
+__all__ = [
+    "Cfg",
+    "LocalCfg",
+    "STRIP_PATTERNS",
+    "VALID_GDN_BACKENDS",
+    "VALID_GDN_CHUNK_PRECS",
+    "VALID_GDN_REC_PRECS",
+    "VALID_KV_DTYPES",
+    "VALID_WEIGHT_DTYPES",
+    "strip_prompt_noise",
+]
