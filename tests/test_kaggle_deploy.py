@@ -183,17 +183,39 @@ def test_launch_dry_run_sets_flag_perms_and_arg_validation(tmp_path: Path) -> No
     meta = json.loads((out_serve / "kernel-metadata.json").read_text(encoding="utf-8"))
     assert meta["id"] == "tixiano/qwen38-tpu-serve"
     assert meta["is_private"] == "true" and meta["enable_tpu"] == "true" and meta["enable_gpu"] == "false"
-    assert meta["dataset_sources"] == ["rahim3/qwen3-8-27b-bf16", "tixiano/qwen38-cache"]
+    assert meta["model_sources"] == [launch.DEFAULT_WEIGHTS_MODEL]
+    assert meta["dataset_sources"] == ["tixiano/qwen38-cache"]
     staged = out_serve / "serve_kaggle.py"
     assert staged.stat().st_size < launch.MAX_SCRIPT_BYTES
     assert stat.S_IMODE(staged.stat().st_mode) == 0o600
     assert "'sets': 5" in staged.read_text(encoding="utf-8")
 
+    # --weights-dataset override switches weights from model_sources to dataset_sources
+    out_ds = tmp_path / "dry_ds"
+    assert (
+        launch.main(
+            [
+                "serve",
+                "--user",
+                "tixiano",
+                "--weights-dataset",
+                "owner/custom-weights",
+                "--dry-run",
+                str(out_ds),
+            ]
+        )
+        == 0
+    )
+    meta_ds = json.loads((out_ds / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert meta_ds["model_sources"] == []
+    assert meta_ds["dataset_sources"] == ["owner/custom-weights"]
+
     out_cache = tmp_path / "dry_cache"
     assert launch.main(["build-cache", "--user", "tixiano", "--mtp", "0", "--dry-run", str(out_cache)]) == 0
     meta_c = json.loads((out_cache / "kernel-metadata.json").read_text(encoding="utf-8"))
     assert meta_c["code_file"] == "build_cache_kaggle.py"
-    assert meta_c["dataset_sources"] == ["rahim3/qwen3-8-27b-bf16"]
+    assert meta_c["model_sources"] == [launch.DEFAULT_WEIGHTS_MODEL]
+    assert meta_c["dataset_sources"] == []
     assert "'api_key': ''" in (out_cache / "build_cache_kaggle.py").read_text(encoding="utf-8")
 
     for bad_argv in (
@@ -201,6 +223,7 @@ def test_launch_dry_run_sets_flag_perms_and_arg_validation(tmp_path: Path) -> No
         ["serve", "--user", "../evil", "--dry-run", str(tmp_path / "b2")],
         ["serve", "--slug", "bad/slug", "--dry-run", str(tmp_path / "b3")],
         ["serve", "--weights-dataset", "no-slash", "--dry-run", str(tmp_path / "b4")],
+        ["serve", "--weights-model", "only/two", "--dry-run", str(tmp_path / "b4m")],
         ["serve", "--cache-dataset", "a/b/c", "--dry-run", str(tmp_path / "b5")],
         ["serve", "--streams", "4", "--sets", "2", "--dry-run", str(tmp_path / "b6")],
     ):
@@ -415,6 +438,17 @@ def test_serve_kaggle_preflight_datasets_and_eos_parsing(tmp_path: Path) -> None
 
     cfg = serve_kaggle.resolve_cfg({"mode": "serve", "weights_dataset": "rahim3/qwen3-8-27b-bf16"})
     assert serve_kaggle.find_weights_dir(cfg, input_roots=(inp / "datasets", inp)) == w_nested
+
+    # Kaggle Model mount discovery (case-insensitive framework + owner/model/fw/var/version)
+    m_root = inp / "models" / "ugvfpdcuwfnh" / "qwen3-8-27b" / "Transformers" / "transformers-bf16" / "1"
+    m_root.mkdir(parents=True)
+    (m_root / "config.json").write_text("{}", encoding="utf-8")
+    (m_root / "model.safetensors.index.json").write_text("{}", encoding="utf-8")
+    assert serve_kaggle.find_model_mount("../evil/a/b/1", input_roots=(inp / "models", inp)) is None
+    cfg_m = serve_kaggle.resolve_cfg(
+        {"mode": "serve", "weights_dataset": "", "weights_model": "ugvfpdcuwfnh/qwen3-8-27b/transformers/transformers-bf16/1"}
+    )
+    assert serve_kaggle.find_weights_dir(cfg_m, input_roots=(inp / "models", inp / "datasets", inp)) == m_root
 
     class _MiniTok:
         def token_to_id(self, s: str) -> int | None:

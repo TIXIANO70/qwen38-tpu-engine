@@ -43,7 +43,8 @@ REPO_ROOT = HERE.parent
 KERNEL_SRC = HERE / "serve_kaggle.py"
 STATE_FILE = Path.home() / ".qwen38-tpu-engine.json"
 
-DEFAULT_WEIGHTS_DATASET = "rahim3/qwen3-8-27b-bf16"
+DEFAULT_WEIGHTS_MODEL = "ugvfpdcuwfnh/qwen3-8-27b/transformers/transformers-bf16/1"
+DEFAULT_WEIGHTS_DATASET = ""
 MAX_SCRIPT_BYTES = 500_000
 MAX_NTFY_BYTES = 1024 * 1024  # 1 MiB response cap (CWE-400)
 _MAX_SEEN_IDS = 4096
@@ -55,6 +56,10 @@ VALID_ENDPOINT_RE = re.compile(
 VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
 _DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+_MODEL_SOURCE_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
+    r"/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(?:/[0-9]{1,6})?$"
+)
 _TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _STATUS_RE = re.compile(r'has status\s+"?(?:KernelWorkerStatus\.)?(\w+)"?', re.IGNORECASE)
 _ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])")
@@ -98,6 +103,15 @@ def _validate_dataset(val: str, label: str) -> str:
     s = val.strip()
     if not _DATASET_RE.fullmatch(s):
         sys.exit(f"Invalid {label} {val!r}: expected 'owner/slug' format")
+    return s
+
+
+def _validate_model_source(val: str, label: str) -> str:
+    s = val.strip()
+    if not _MODEL_SOURCE_RE.fullmatch(s):
+        sys.exit(
+            f"Invalid {label} {val!r}: expected 'owner/model/framework/variation[/version]' format"
+        )
     return s
 
 
@@ -224,8 +238,10 @@ def build_kernel_metadata(
     slug: str,
     code_file: str,
     datasets: Sequence[str],
+    models: Sequence[str] = (),
 ) -> dict[str, Any]:
     clean_datasets = [d.strip() for d in datasets if d and d.strip()]
+    clean_models = [m.strip() for m in models if m and m.strip()]
     return {
         "id": f"{user}/{slug}",
         "title": slug,
@@ -239,7 +255,7 @@ def build_kernel_metadata(
         "dataset_sources": clean_datasets,
         "competition_sources": [],
         "kernel_sources": [],
-        "model_sources": [],
+        "model_sources": clean_models,
     }
 
 
@@ -504,16 +520,24 @@ def _validate_common_args(args: argparse.Namespace) -> None:
         _validate_slug(args.slug, "--slug")
     if args.user:
         _validate_slug(args.user, "--user")
-    _validate_dataset(args.weights_dataset, "--weights-dataset")
+    if args.weights_dataset:
+        _validate_dataset(args.weights_dataset, "--weights-dataset")
+    elif args.weights_model:
+        _validate_model_source(args.weights_model, "--weights-model")
+    else:
+        sys.exit("Specify either --weights-model or --weights-dataset")
     if getattr(args, "cache_dataset", ""):
         _validate_dataset(args.cache_dataset, "--cache-dataset")
 
 
 def _build_launch_cfg(args: argparse.Namespace, *, mode: str, topic: str, api_key: str) -> dict[str, Any]:
     sets_val = args.sets if args.sets is not None else (args.streams + 1)
+    weights_ds = (args.weights_dataset or "").strip()
+    weights_model = "" if weights_ds else (args.weights_model or "").strip()
     return {
         "mode": mode,
-        "weights_dataset": args.weights_dataset.strip(),
+        "weights_dataset": weights_ds,
+        "weights_model": weights_model,
         "cache_dataset": (getattr(args, "cache_dataset", "") or "").strip(),
         "precision": args.precision,
         "kv_dtype": args.kv_dtype,
@@ -543,7 +567,8 @@ def _stage_or_push(
     rendered = render_kernel_script(cfg)
     slug = args.slug or default_slug
     code_file = "serve_kaggle.py" if mode == "serve" else "build_cache_kaggle.py"
-    datasets = [cfg["weights_dataset"]]
+    datasets: list[str] = [cfg["weights_dataset"]] if cfg["weights_dataset"] else []
+    models: list[str] = [cfg["weights_model"]] if cfg["weights_model"] else []
     if mode == "serve" and cfg["cache_dataset"]:
         datasets.append(cfg["cache_dataset"])
 
@@ -551,18 +576,18 @@ def _stage_or_push(
         out_dir = Path(args.dry_run)
         out_dir.mkdir(parents=True, exist_ok=True)
         user = (args.user or "dryrun-user").strip()
-        meta = build_kernel_metadata(user, slug, code_file, datasets)
+        meta = build_kernel_metadata(user, slug, code_file, datasets, models)
         _write_atomic_0600(out_dir / code_file, rendered)
         (out_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         say(
             f"Dry-run staged in {out_dir}: {code_file} ({len(rendered.encode('utf-8'))} bytes < {MAX_SCRIPT_BYTES}), "
-            f"datasets={meta['dataset_sources']}"
+            f"datasets={meta['dataset_sources']}, models={meta['model_sources']}"
         )
         return
 
     check_kaggle_auth()
     user = detect_kaggle_username(args.user)
-    meta = build_kernel_metadata(user, slug, code_file, datasets)
+    meta = build_kernel_metadata(user, slug, code_file, datasets, models)
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         _write_atomic_0600(td_path / code_file, rendered)
@@ -573,7 +598,8 @@ def _stage_or_push(
         if r.returncode != 0 or "successfully pushed" not in out.lower():
             sys.exit(f"Kaggle push failed:\n{out}")
         for ln in out.splitlines():
-            if "not valid dataset sources" in ln.lower():
+            low = ln.lower()
+            if "not valid dataset sources" in low or "not valid model sources" in low:
                 say(f"WARNING: {ln.strip()}")
 
     save_state({"kernel": f"{user}/{slug}", "topic": topic, "api_key": api_key, "mode": mode})
@@ -630,7 +656,16 @@ def _add_engine_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--sets", type=int, default=None, help="Total HBM cache sets (default: streams + 1)")
     parser.add_argument("--mtp", type=int, default=3, choices=[0, 3], help="Speculative MTP tokens (0 or 3)")
     parser.add_argument("--gdn-backend", default="xla", choices=["xla", "pallas"], help="GDN recurrent backend")
-    parser.add_argument("--weights-dataset", default=DEFAULT_WEIGHTS_DATASET, help="Kaggle weights dataset slug")
+    parser.add_argument(
+        "--weights-model",
+        default=DEFAULT_WEIGHTS_MODEL,
+        help="Kaggle Model ref 'owner/model/framework/variation[/version]' for BF16 weights",
+    )
+    parser.add_argument(
+        "--weights-dataset",
+        default=DEFAULT_WEIGHTS_DATASET,
+        help="Optional Kaggle dataset slug 'owner/slug' (overrides --weights-model if set)",
+    )
     parser.add_argument("--verbose", action="store_true", help="Stream verbose install/runtime logs")
     parser.add_argument("--dry-run", metavar="DIR", help="Stage packaged script & metadata into DIR without pushing")
 

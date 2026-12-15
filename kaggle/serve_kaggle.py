@@ -79,7 +79,8 @@ _MAX_TUNNEL_RESTARTS = 5
 
 DEFAULTS: dict[str, Any] = {
     "mode": "serve",
-    "weights_dataset": "rahim3/qwen3-8-27b-bf16",
+    "weights_dataset": "",
+    "weights_model": "ugvfpdcuwfnh/qwen3-8-27b/transformers/transformers-bf16/1",
     "weights_dir": "",
     "cache_dataset": "",
     "precision": "w8a16",
@@ -303,30 +304,95 @@ def find_dataset_mount(
     return None
 
 
+def find_model_mount(
+    model_ref: str,
+    *,
+    input_roots: Sequence[Path] = (Path("/kaggle/input/models"), Path("/kaggle/input")),
+) -> Path | None:
+    """Locate a mounted Kaggle Model (`owner/model/framework/variation[/version]`) confined to `input_roots`."""
+    ref = model_ref.strip().strip("/")
+    if not ref or ".." in Path(ref).parts or any(c in ref for c in ("*", "?", "[", "]")):
+        return None
+    parts = ref.split("/")
+    if len(parts) not in (4, 5):
+        return None
+    owner, model, fw, var = parts[:4]
+    ver = parts[4] if len(parts) == 5 else None
+
+    rel_cands: list[Path] = []
+    fw_variants = list(dict.fromkeys((fw, fw.lower(), fw.capitalize())))
+    for fw_v in fw_variants:
+        if ver is not None:
+            rel_cands.append(Path(owner, model, fw_v, var, ver))
+            rel_cands.append(Path(model, fw_v, var, ver))
+        rel_cands.append(Path(owner, model, fw_v, var))
+        rel_cands.append(Path(model, fw_v, var))
+
+    for root in input_roots:
+        for rel in rel_cands:
+            cand = root / rel
+            if _is_confined_under(root, cand) and cand.is_dir():
+                return cand
+    # Case-insensitive framework fallback inside owner/model or model
+    esc_owner, esc_model, esc_var = glob.escape(owner), glob.escape(model), glob.escape(var)
+    tail = f"/{glob.escape(ver)}" if ver is not None else ""
+    for root in input_roots:
+        esc_root = glob.escape(str(root))
+        for pat in (
+            f"{esc_root}/{esc_owner}/{esc_model}/*/{esc_var}{tail}",
+            f"{esc_root}/{esc_model}/*/{esc_var}{tail}",
+        ):
+            for hit in sorted(glob.glob(pat)):
+                p = Path(hit)
+                if _is_confined_under(root, p) and p.is_dir():
+                    return p
+    return None
+
+
 def _is_weights_dir(p: Path) -> bool:
     if not (p / "config.json").is_file():
         return False
     return (p / "model.safetensors.index.json").is_file() or any(p.glob("*.safetensors"))
 
 
+def _descend_weights_dir(mount: Path) -> Path | None:
+    if _is_weights_dir(mount):
+        return mount
+    for child in sorted(mount.iterdir()):
+        if child.is_dir() and _is_weights_dir(child):
+            return child
+    return None
+
+
 def find_weights_dir(
     cfg: Mapping[str, Any],
     *,
-    input_roots: Sequence[Path] = (Path("/kaggle/input/datasets"), Path("/kaggle/input")),
+    input_roots: Sequence[Path] = (
+        Path("/kaggle/input/models"),
+        Path("/kaggle/input/datasets"),
+        Path("/kaggle/input"),
+    ),
 ) -> Path | None:
     override = str(cfg.get("weights_dir") or "").strip()
     if override:
         p = Path(override)
         return p if _is_weights_dir(p) else None
 
-    mount = find_dataset_mount(str(cfg.get("weights_dataset") or ""), input_roots=input_roots)
-    if mount is None:
-        return None
-    if _is_weights_dir(mount):
-        return mount
-    for child in sorted(mount.iterdir()):
-        if child.is_dir() and _is_weights_dir(child):
-            return child
+    ds_ref = str(cfg.get("weights_dataset") or "").strip()
+    if ds_ref:
+        mount = find_dataset_mount(ds_ref, input_roots=input_roots)
+        if mount is not None:
+            found = _descend_weights_dir(mount)
+            if found is not None:
+                return found
+
+    model_ref = str(cfg.get("weights_model") or "").strip()
+    if model_ref:
+        mount = find_model_mount(model_ref, input_roots=input_roots)
+        if mount is not None:
+            found = _descend_weights_dir(mount)
+            if found is not None:
+                return found
     return None
 
 
@@ -490,11 +556,12 @@ def run_preflight(cfg: Mapping[str, Any]) -> Path:
     """Validate mounted weights, Internet access, and TPU availability in an ephemeral subprocess."""
     weights = find_weights_dir(cfg)
     if weights is None:
+        src_desc = cfg.get("weights_dataset") or cfg.get("weights_model") or "<unset>"
         fail(
             cfg,
             "datasets",
-            f"Weights dataset {cfg['weights_dataset']!r} not mounted (expected config.json + safetensors). "
-            "Attach `rahim3/qwen3-8-27b-bf16` (or pass --weights-dir) and retry.",
+            f"Weights source {src_desc!r} not mounted (expected config.json + safetensors). "
+            "Attach a valid Kaggle Model (--weights-model) or Dataset (--weights-dataset) and retry.",
         )
 
     try:

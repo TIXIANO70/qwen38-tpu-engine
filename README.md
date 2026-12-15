@@ -46,18 +46,18 @@ uv run --isolated --no-default-groups python -c \
 ```
 
 ### Kaggle TPU `v5e-8` Deployment
-Requires an authenticated Kaggle CLI (`~/.kaggle/kaggle.json`, mode `0600`) and phone-verified Kaggle account (Internet enabled).
+Requires an authenticated Kaggle CLI (`uv tool install --with six kaggle` for `kaggle==2.2.5`, using `~/.kaggle/access_token` or legacy `~/.kaggle/kaggle.json` with mode `0600`) and a phone-verified Kaggle account (Internet enabled). By default, weights mount from the SHA-256-verified Kaggle Model `ugvfpdcuwfnh/qwen3-8-27b/transformers/transformers-bf16/1` via `model_sources` (override with `--weights-model` or `--weights-dataset`).
 
 ```bash
 # 1. Optional one-time build of reusable AOT (.jaxexp) + XLA cache_bundle dataset (< 20.5 GB)
-python3 kaggle/launch.py build-cache --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3
+python3 kaggle/launch.py build-cache --user <user> --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3
 # Download kernel output and publish `out/cache_bundle` preserving nested `exported/` and `jax_cache/` dirs:
 kaggle kernels output <user>/qwen38-cache-builder -p out
 kaggle datasets init -p out/cache_bundle  # edit dataset-metadata.json (id: "<user>/qwen38-cache-bundle")
 kaggle datasets create -p out/cache_bundle --dir-mode tar
 
 # 2. Launch serving session on Kaggle TPU v5e-8 (with or without --cache-dataset)
-python3 kaggle/launch.py serve --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3 \
+python3 kaggle/launch.py serve --user <user> --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3 \
   --cache-dataset <user>/qwen38-cache-bundle
 
 # 3. Inspect status / re-attach / stop session
@@ -111,18 +111,18 @@ XLA_FLAGS=--xla_force_host_platform_device_count=8 uv run python tests/harness_s
 ```
 
 ### Despliegue en Kaggle TPU `v5e-8`
-Requiere Kaggle CLI autenticado (`~/.kaggle/kaggle.json` con permisos `0600`) y cuenta verificada con Internet habilitado:
+Requiere Kaggle CLI autenticado (`uv tool install --with six kaggle` en `kaggle==2.2.5`, con `~/.kaggle/access_token` o `~/.kaggle/kaggle.json` en `0600`) y cuenta verificada con Internet habilitado. Por defecto monta los pesos BF16 verificados desde Kaggle Models (`ugvfpdcuwfnh/qwen3-8-27b/transformers/transformers-bf16/1` vía `model_sources`; opcionalmente `--weights-model` o `--weights-dataset`):
 
 ```bash
 # 1. (Opcional, una sola vez) Compilar dataset reutilizable de caché AOT + XLA (< 20.5 GB)
-python3 kaggle/launch.py build-cache --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3
+python3 kaggle/launch.py build-cache --user <usuario> --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3
 # Descargar salida del kernel y subir `out/cache_bundle` preservando subdirectorios `exported/` y `jax_cache/`:
 kaggle kernels output <usuario>/qwen38-cache-builder -p out
 kaggle datasets init -p out/cache_bundle  # editar dataset-metadata.json (id: "<usuario>/qwen38-cache-bundle")
 kaggle datasets create -p out/cache_bundle --dir-mode tar
 
 # 2. Desplegar el servidor en Kaggle TPU v5e-8 (el api_key nunca viaja por ntfy.sh; vive en ~/.qwen38-tpu-engine.json 0600)
-python3 kaggle/launch.py serve --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3 \
+python3 kaggle/launch.py serve --user <usuario> --precision w8a16 --kv-dtype bf16 --streams 3 --mtp 3 \
   --cache-dataset <usuario>/qwen38-cache-bundle
 
 # 3. Consultar estado / re-adjuntar logs / detener sesión
